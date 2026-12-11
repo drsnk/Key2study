@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-theme-doc="off">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Key to Study" />
+    <title>Key to Study — Question Bank PDF &amp; Synchronized Answer Key Reader</title>
+    <meta
+      name="description"
+      content="Offline-first Question Bank PDF reader with synchronized section-aware Answer Keys for iPadOS Safari."
+    />
+    <meta property="og:title" content="Key to Study — Question Bank PDF &amp; Synchronized Answer Key Reader" />
+    <meta
+      property="og:description"
+      content="Offline-first Question Bank PDF reader with synchronized section-aware Answer Keys for iPadOS Safari."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('keysplit_theme');
+          if (saved === 'light' || saved === 'dark' || saved === 'amoled' || saved === 'warm') {
+            document.documentElement.setAttribute('data-theme', saved);
+            if (saved !== 'light') document.documentElement.classList.add('dark');
+          }
+          var rawSettings = localStorage.getItem('keysplit_settings');
+          if (rawSettings) {
+            var parsed = JSON.parse(rawSettings);
+            document.documentElement.setAttribute(
+              'data-theme-doc',
+              parsed && parsed.applyThemeToDocument ? 'on' : 'off'
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script
+      src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"
+      crossorigin="anonymous"
+      referrerpolicy="no-referrer"
+    ></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
