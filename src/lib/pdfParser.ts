@@ -1,6 +1,7 @@
 import { PdfDocumentProxy, PdfOutlineItem } from './pdfjs';
 import {
   AnswerKeyEntry,
+  ExplanationAnchor,
   ParsedDocumentMap,
   ParsedSection,
   QuestionAnchor,
@@ -9,7 +10,7 @@ import {
   SelectionRole,
 } from '../types';
 
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 8;
 
 export interface TextSpan {
   str: string;
@@ -51,7 +52,7 @@ interface TocEntry {
 }
 
 const SECTION_HEADING_RE =
-  /^(?:chapter|section|unit|part|module|topic|block|paper|set|test)\s+[A-Z0-9IVXLCM]+(?:[\s:.\-–—]+.{0,80})?$/i;
+  /^(?:chapter|section|unit|part|module|topic|block|paper|set|test)\s+(?:\d{1,3}|[IVXLCM]{1,6}|[A-Z])(?:\s*$|[\s:.\-–—]+.{0,80}$)/i;
 
 const ANSWER_KEY_HEADING_RE =
   /^(?:answer\s*keys?|answers?\s*(?:sheet|table|grid)?|correct\s*answers?|key\s*to\s*(?:questions?|answers?)|self[- ]assessment\s*key)\b/i;
@@ -71,11 +72,11 @@ const ANSWER_COL_HEADER_RE =
   /^(?:correct\s*(?:ans(?:wer)?s?|opt(?:ion)?|choice|key)|right\s*ans(?:wer)?|best\s*ans(?:wer)?|ans(?:wer)?s?\.?|key|correct|opt(?:ion)?)$/i;
 
 const QUESTION_START_RE =
-  /^(?:(?:Q\.?\s*[-–—]?|Question\s*#?\s*|#)\s*0*(\d{1,4})\s*(?:[.):\-–—]\s*|\s+)|[([]\s*0*(\d{1,4})\s*[)\]]\s*|0*(\d{1,4})\s*[.):]\s+)(\S.*)$/i;
+  /^(?:(?:Q\.?\s*(?:No\.?\s*)?[-–—]?|Ques(?:tion)?\.?\s*(?:No\.?\s*)?#?\s*|#)\s*0*(\d{1,4})\s*(?:[.):\-–—]\s*|\s+)|[([]\s*0*(\d{1,4})\s*[)\]]\s*|0*(\d{1,4})\s*[.):]\s+)(\S.*)$/i;
 const QUESTION_STANDALONE_RE =
-  /^(?:Q\.?\s*[-–—]?|Question\s*#?\s*|#)\s*0*(\d{1,4})\s*[.):\-–—]?$/i;
+  /^(?:Q\.?\s*(?:No\.?\s*)?[-–—]?|Ques(?:tion)?\.?\s*(?:No\.?\s*)?#?\s*|#)\s*0*(\d{1,4})\s*[.):\-–—]?$/i;
 const QUESTION_BARE_SPAN_RE =
-  /^(?:(?:Q\.?\s*[-–—]?|Question\s*#?\s*|#)\s*0*(\d{1,4})\s*[.):\-–—]?|[([]\s*0*(\d{1,4})\s*[)\]]|0*(\d{1,4})\s*[.):]?)$/i;
+  /^(?:(?:Q\.?\s*(?:No\.?\s*)?[-–—]?|Ques(?:tion)?\.?\s*(?:No\.?\s*)?#?\s*|#)\s*0*(\d{1,4})\s*[.):\-–—]?|[([]\s*0*(\d{1,4})\s*[)\]]|0*(\d{1,4})\s*[.):]?)$/i;
 
 const VALID_ANSWER_TOKEN_RE =
   /^(?:[A-E]|[1-5]|TRUE|FALSE|T|F|[A-E](?:[,/&][A-E]){1,3})$/i;
@@ -85,6 +86,21 @@ function isFontBold(fontName: string, fontFamily?: string): boolean {
   if (/(bold|black|heavy|semibold|demi|medi)/.test(combined)) return true;
   if (/(?:^|[-_])b(?:old)?$/i.test(fontName)) return true;
   return false;
+}
+
+function cleanSectionTitle(raw: string): string {
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return trimmed;
+  // Strip redundant leading serial/chapter column number ("3 Fingerprint...", "1.Basics...", "12 - Toxicology")
+  // when a real title (>= 3 letters) remains so the Chapter Selector never shows double numbers.
+  const stripped = trimmed
+    .replace(/^\d{1,3}\s*(?:[.):\-–—]\s*|\s+)/, '')
+    .replace(/^\d{1,3}\.(?=[A-Za-z])/, '')
+    .trim();
+  if (stripped.length >= 3 && /[A-Za-z]{3}/.test(stripped)) {
+    return stripped;
+  }
+  return trimmed;
 }
 
 function normalizeTitleForMatch(raw: string): string {
@@ -365,21 +381,68 @@ export async function inspectSelectedPdfRegion(
 function isRunningHeaderOrFooter(line: PageLine): boolean {
   const yNorm = line.y / line.pageHeight;
   if (yNorm < 0.055 || yNorm > 0.935) {
-    if (SECTION_HEADING_RE.test(line.text) || ANSWER_KEY_HEADING_RE.test(line.text)) {
+    const trimmed = line.text.trim();
+    if (
+      SECTION_HEADING_RE.test(trimmed) ||
+      ANSWER_KEY_HEADING_RE.test(trimmed) ||
+      QUESTION_STANDALONE_RE.test(trimmed) ||
+      /^(?:Q\.?\s*(?:No\.?\s*)?[-–—]?|Ques(?:tion)?\.?\s*(?:No\.?\s*)?#?\s*)\s*0*\d{1,4}\b/i.test(
+        trimmed
+      )
+    ) {
       return false;
     }
-    if (/^(?:page\s*\d+|\d+\s*(?:of|\/)\s*\d+|\d+)$/i.test(line.text) || line.fontSize <= 9.5) {
+    if (/^(?:page\s*\d+|\d+\s*(?:of|\/)\s*\d+|\d+)$/i.test(trimmed) || line.fontSize <= 9.5) {
       return true;
     }
   }
   return false;
 }
 
-function isAutoTocPage(lines: PageLine[]): boolean {
-  if (lines.length < 3) return false;
+const TOC_COL_PAGE_RE = /^(?:page|pg\.?|page\s*no\.?|pg\.?\s*no\.?|p\.?\s*no\.?)$/i;
+const TOC_COL_LABEL_RE =
+  /^(?:chapter|ch\.?|section|sec\.?|unit|module|topic|title|contents?|name|subject|s\.?\s*no\.?|sr\.?\s*no\.?|sl\.?\s*no\.?|no\.?|#)$/i;
+
+/**
+ * Detects multi-column Table of Contents header rows such as:
+ * "Chapter | Title | Page", "S.No. | Topic | Page No.", "Unit | Chapter Name | Pg".
+ */
+function isTocTableHeaderLine(line: PageLine): boolean {
+  const text = line.text.trim();
+  if (!text || text.length > 70) return false;
+  if (detectQuestionAnswerTableColumns(line) || ANSWER_KEY_HEADING_RE.test(text)) return false;
+
+  const cells = groupLineIntoCells(line, 0.85);
+  const tokens =
+    cells.length >= 2
+      ? cells.map((c) => c.text.replace(/[|:]+/g, '').trim()).filter(Boolean)
+      : text.split(/\s+/).filter(Boolean);
+
+  if (tokens.length < 2 || tokens.length > 5) return false;
+
+  let hasPageCol = false;
+  let hasLabelCol = false;
+  for (const tok of tokens) {
+    if (TOC_COL_PAGE_RE.test(tok)) {
+      hasPageCol = true;
+    } else if (TOC_COL_LABEL_RE.test(tok)) {
+      hasLabelCol = true;
+    } else if (/^(?:chapter\s+name|topic\s+name|section\s+title)$/i.test(tok)) {
+      hasLabelCol = true;
+    } else {
+      return false;
+    }
+  }
+  return hasPageCol && hasLabelCol;
+}
+
+function isAutoTocPage(lines: PageLine[], isContinuation = false): boolean {
+  if (lines.length < 2) return false;
   let tocLike = 0;
   let hasTocHeading = false;
+  let hasTocTableHeader = false;
   let answerRowCount = 0;
+  let contentLineCount = 0;
   const trailingNumbers: number[] = [];
 
   for (const line of lines) {
@@ -394,9 +457,22 @@ function isAutoTocPage(lines: PageLine[]): boolean {
       return false;
     }
 
+    if (isRunningHeaderOrFooter(line)) continue;
+    // Ignore tiny footer watermark lines like "Sold by @..."
+    if (line.y / Math.max(1, line.pageHeight) > 0.88 && /(?:sold\s+by|@|telegram|t\.me\/|copyright)/i.test(text)) {
+      continue;
+    }
+
+    contentLineCount++;
+
+    if (isTocTableHeaderLine(line)) {
+      hasTocTableHeader = true;
+      continue;
+    }
+
     if (
       extractStrictAnswerPairs(line) ||
-      /^(?:Q\.?\s*|Question\s*#?\s*|Item\s*#?\s*)\d{1,4}\b/i.test(text)
+      /^(?:Q\.?\s*(?:No\.?\s*)?|Ques(?:tion)?\.?\s*#?\s*|Item\s*#?\s*)\d{1,4}\b/i.test(text)
     ) {
       answerRowCount++;
     }
@@ -421,12 +497,12 @@ function isAutoTocPage(lines: PageLine[]): boolean {
   }
 
   // Reject pages dominated by Question/Answer rows
-  if (!hasTocHeading && answerRowCount >= 3 && answerRowCount >= tocLike * 0.4) {
+  if (!hasTocHeading && !hasTocTableHeader && answerRowCount >= 3 && answerRowCount >= tocLike * 0.4) {
     return false;
   }
 
   // Reject numeric answer tables whose trailing digits are non-monotonic option choices (1..5)
-  if (!hasTocHeading && trailingNumbers.length >= 4) {
+  if (!hasTocHeading && !hasTocTableHeader && trailingNumbers.length >= 4) {
     const allSmallChoices = trailingNumbers.every((n) => n >= 1 && n <= 5);
     let inversions = 0;
     for (let i = 1; i < trailingNumbers.length; i++) {
@@ -440,7 +516,27 @@ function isAutoTocPage(lines: PageLine[]): boolean {
     }
   }
 
-  return (hasTocHeading && tocLike >= 2) || (lines.length >= 5 && tocLike / lines.length >= 0.45);
+  // A page with an explicit "Chapter | Title | Page" table header and >= 1 TOC row
+  // (including final overflow TOC pages with only 1 remaining chapter row) is always a TOC page.
+  if (hasTocTableHeader && tocLike >= 1 && answerRowCount === 0) {
+    return true;
+  }
+
+  // Immediately following another TOC page, a short overflow page with 1–4 TOC rows is a continuation TOC page.
+  if (
+    isContinuation &&
+    tocLike >= 1 &&
+    answerRowCount === 0 &&
+    contentLineCount <= 5 &&
+    tocLike / Math.max(1, contentLineCount) >= 0.45
+  ) {
+    return true;
+  }
+
+  return (
+    (hasTocHeading && tocLike >= 2) ||
+    (contentLineCount >= 4 && tocLike / contentLineCount >= 0.45)
+  );
 }
 
 /**
@@ -465,6 +561,7 @@ function extractTocEntriesFromPages(
 
     for (const line of rawLines) {
       if (isRunningHeaderOrFooter(line)) continue;
+      if (isTocTableHeaderLine(line)) continue;
       if (activeRegions.length > 0) {
         const yNorm = line.y / line.pageHeight;
         const inside = activeRegions.some((r) => yNorm >= r.y0 - 0.02 && yNorm <= r.y1 + 0.02);
@@ -518,7 +615,8 @@ function extractTocEntriesFromPages(
         continue;
       }
 
-      const normalized = normalizeTitleForMatch(title);
+      const cleanedTitle = cleanSectionTitle(title);
+      const normalized = normalizeTitleForMatch(cleanedTitle);
       if (normalized.length < 2) continue;
 
       // If user explicitly marked TOC page, allow title-only entries too; otherwise require printedPage or explicit section phrasing
@@ -533,7 +631,7 @@ function extractTocEntriesFromPages(
       if (!seenNorm.has(normalized)) {
         seenNorm.add(normalized);
         entries.push({
-          title,
+          title: cleanedTitle,
           normalized,
           printedPage,
           tocPage: pageNum,
@@ -1379,6 +1477,7 @@ function extractSectionAnswerTable(
   answers: AnswerKeyEntry[];
   answerKeyPage?: number;
   firstAnswerBlockLineIndex: number;
+  lastAnswerTableLineIndex: number;
   answerKeyStartCoords: Map<number, number>;
 } {
   const answerKeySample = calibration?.answerKeySample;
@@ -1389,6 +1488,7 @@ function extractSectionAnswerTable(
   const answerKeyStartCoords = new Map<number, number>();
   let answerKeyPage: number | undefined;
   let firstAnswerBlockLineIndex = lines.length;
+  let lastAnswerTableLineIndex = -1;
 
   let inTableMode = false;
   let tableExtractedCount = 0;
@@ -1483,6 +1583,7 @@ function extractSectionAnswerTable(
 
     if (pairs && pairs.length > 0) {
       nonTableStreak = 0;
+      lastAnswerTableLineIndex = i;
       if (!answerKeyPage) answerKeyPage = line.page;
       if (firstAnswerBlockLineIndex === lines.length) {
         firstAnswerBlockLineIndex = pendingStartLineIndex ?? i;
@@ -1533,6 +1634,7 @@ function extractSectionAnswerTable(
     answers: Array.from(seenAnswers.values()).sort((a, b) => a.numericNo - b.numericNo),
     answerKeyPage,
     firstAnswerBlockLineIndex: seenAnswers.size > 0 ? firstAnswerBlockLineIndex : lines.length,
+    lastAnswerTableLineIndex: seenAnswers.size > 0 ? lastAnswerTableLineIndex : -1,
     answerKeyStartCoords,
   };
 }
@@ -1567,7 +1669,6 @@ function detectQuestionOnLine(
 ): QuestionDetectionHit | null {
   const xRatio = line.x / Math.max(1, line.pageWidth);
   const isLeftAligned = xRatio <= 0.3 || (xRatio >= 0.45 && xRatio <= 0.58);
-  if (!isLeftAligned) return null;
 
   const text = line.text.trim();
   if (!text) return null;
@@ -1575,6 +1676,34 @@ function detectQuestionOnLine(
   if (/^(?:[([]?[A-E][)\].:])\s+/i.test(text)) return null;
   // Exclude pure answer-key pairs on a line
   if (extractStrictAnswerPairs(line)) return null;
+
+  // Standalone explicit heading line like "Question 12:", "Q. 12", "Ques 12:"
+  // Works reliably even when the stem starts on the next page (page-break split),
+  // after an embedded clinical image/diagram, or across a bottom watermark.
+  const standaloneMatch = xRatio <= 0.65 ? text.match(QUESTION_STANDALONE_RE) : null;
+  if (standaloneMatch) {
+    const num = parseInt(standaloneMatch[1], 10);
+    if (num >= 1 && num <= 2000) {
+      // Only reject if immediately followed on the same page by a single bare Answer Key token
+      // (a split 2-line Answer Key table row like "Question 12" followed directly by "B").
+      const isTwoLineAnswerKeyRow =
+        Boolean(nextLine) &&
+        nextLine!.page === line.page &&
+        nextLine!.y - line.y > 0 &&
+        nextLine!.y - line.y <= Math.max(26, line.fontSize * 2.4) &&
+        VALID_ANSWER_TOKEN_RE.test(nextLine!.text.trim());
+      if (!isTwoLineAnswerKeyRow) {
+        return {
+          qNo: String(num),
+          numericNo: num,
+          hasExplicitPrefix: true,
+          confidence: 7.5 + (line.isBold ? 1.5 : 0),
+        };
+      }
+    }
+  }
+
+  if (!isLeftAligned) return null;
 
   const directMatch = text.match(QUESTION_START_RE);
   if (directMatch) {
@@ -1591,28 +1720,6 @@ function detectQuestionOnLine(
         hasExplicitPrefix,
         confidence: (hasExplicitPrefix ? 6 : 3.5) + marginBonus + styleBonus,
       };
-    }
-  }
-
-  // Standalone heading line like "Question 12" or "Q. 12" with the stem starting on the next line
-  const standaloneMatch = text.match(QUESTION_STANDALONE_RE);
-  if (standaloneMatch) {
-    const num = parseInt(standaloneMatch[1], 10);
-    if (num >= 1 && num <= 2000) {
-      const hasStemNext =
-        !nextLine ||
-        (nextLine.page === line.page &&
-          nextLine.y - line.y > 0 &&
-          nextLine.y - line.y <= Math.max(48, line.fontSize * 4.2) &&
-          !VALID_ANSWER_TOKEN_RE.test(nextLine.text.trim()));
-      if (hasStemNext) {
-        return {
-          qNo: String(num),
-          numericNo: num,
-          hasExplicitPrefix: true,
-          confidence: 7 + (line.isBold ? 1.5 : 0),
-        };
-      }
     }
   }
 
@@ -1731,8 +1838,643 @@ function selectBestQuestionAnchors(
   return result;
 }
 
+interface CandidateExplanationAnchor {
+  anchor: ExplanationAnchor;
+  confidence: number;
+  lineIndex: number;
+}
+
+const STEM_STOP_WORDS = new Set([
+  'what',
+  'which',
+  'when',
+  'where',
+  'with',
+  'from',
+  'that',
+  'this',
+  'these',
+  'those',
+  'most',
+  'likely',
+  'following',
+  'except',
+  'true',
+  'false',
+  'about',
+  'patient',
+  'presents',
+  'years',
+  'year',
+  'male',
+  'female',
+  'history',
+  'diagnosis',
+  'best',
+  'next',
+  'step',
+  'question',
+  'correct',
+  'option',
+  'answer',
+  'explanation',
+  'solution',
+]);
+
+function extractStemContentTokens(raw: string): Set<string> {
+  const cleaned = raw
+    .replace(/^(?:(?:Q\.?\s*[-–—]?|Question\s*#?\s*|#)\s*\d{1,4}|\d{1,4}\s*[.):])\s*/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ');
+  const tokens = new Set<string>();
+  for (const w of cleaned.split(/\s+/)) {
+    if (w.length >= 4 && !STEM_STOP_WORDS.has(w) && !/^\d+$/.test(w)) {
+      tokens.add(w);
+    }
+  }
+  return tokens;
+}
+
+function computeStemTokenOverlap(qTokens: Set<string>, candTokens: Set<string>): number {
+  if (qTokens.size < 3 || candTokens.size < 3) return 0;
+  let shared = 0;
+  for (const t of qTokens) {
+    if (candTokens.has(t)) shared++;
+  }
+  if (shared < 3) return 0;
+  return shared / Math.min(qTokens.size, candTokens.size);
+}
+
+const EXPLICIT_EXPL_NUM_RE =
+  /^(?:(?:detailed\s+)?(?:sol(?:ution)?|exp(?:lanation)?|ans(?:wer)?|rationale|discussion|hint|comment)s?\.?\s*(?:for|to|of)?\s*(?:question|ques\.?|q\.?|#)?\s*[-–—#:]?\s*0*(\d{1,4})|(?:q\.?\s*[-–—]?|question\s*#?\s*)0*(\d{1,4})\s*(?:[-–—:.)]|\s)+(?:detailed\s+)?(?:sol(?:ution)?|exp(?:lanation)?|ans(?:wer)?|rationale|correct|discussion))(?:\b|[.):\-–—]|$)/i;
+
+const EXPLANATION_ZONE_Q_HEADER_RE =
+  /^(?:question\s*#?\s*|ques\.?\s*#?\s*|q\.?\s*[-–—#]?\s*)0*(\d{1,4})(?:\s*[.):\-–—]|\s|$)/i;
+
+const UNNUMBERED_EXPL_MARKER_RE =
+  /^(?:(?:detailed\s+)?(?:explanation|solution|rationale|discussion|answer\s+explanation)|exp\.?|sol\.?)\s*[:.\-–—]?(\s|$)/i;
+
 /**
- * Establishes canonical two-way links between Question n (`QuestionAnchor`) and Answer Key n (`AnswerKeyEntry`)
+ * Globally optimal monotonic Dynamic Programming selector for Explanation anchors.
+ * Prevents numbered sub-lists inside explanation prose (e.g. "1. Epidermis 2. Dermis")
+ * from overriding real Explanation n headers while tolerating missing explanations.
+ */
+function selectBestExplanationAnchors(
+  expectedNums: number[],
+  candidatesByNum: Map<number, CandidateExplanationAnchor[]>
+): ExplanationAnchor[] {
+  const orderedNums = expectedNums.filter((n) => (candidatesByNum.get(n)?.length ?? 0) > 0);
+  if (orderedNums.length === 0) return [];
+
+  // Limit per-number candidates to top 6 by confidence to keep DP ultra-fast
+  const candLists: CandidateExplanationAnchor[][] = orderedNums.map((n) => {
+    const list = [...(candidatesByNum.get(n) || [])];
+    list.sort((a, b) => b.confidence - a.confidence || a.lineIndex - b.lineIndex);
+    return list.slice(0, 6);
+  });
+
+  // DP over (itemIdx, candidateIdx): best strictly increasing chain across orderedNums
+  const dpScore: number[][] = candLists.map((list) => list.map((c) => c.confidence));
+  const dpPrev: Array<Array<{ itemIdx: number; candIdx: number } | null>> = candLists.map((list) =>
+    list.map(() => null)
+  );
+
+  let bestGlobalScore = -Infinity;
+  let bestGlobalEnd: { itemIdx: number; candIdx: number } | null = null;
+
+  for (let i = 0; i < candLists.length; i++) {
+    for (let c = 0; c < candLists[i].length; c++) {
+      const curr = candLists[i][c];
+      const currPos = curr.anchor.page + curr.anchor.yNorm;
+
+      let bestPrevScore = 0;
+      let bestPrevPtr: { itemIdx: number; candIdx: number } | null = null;
+
+      for (let pi = 0; pi < i; pi++) {
+        for (let pc = 0; pc < candLists[pi].length; pc++) {
+          const prev = candLists[pi][pc];
+          if (prev.lineIndex >= curr.lineIndex) continue;
+          const prevPos = prev.anchor.page + prev.anchor.yNorm;
+          if (prevPos >= currPos) continue;
+
+          // Slight bonus when explanations have realistic spacing rather than tightly packed 1-line bullet lists
+          const spacingBonus = curr.lineIndex - prev.lineIndex >= 3 ? 0.6 : 0;
+          const total = dpScore[pi][pc] + spacingBonus;
+          if (total > bestPrevScore) {
+            bestPrevScore = total;
+            bestPrevPtr = { itemIdx: pi, candIdx: pc };
+          }
+        }
+      }
+
+      dpScore[i][c] = bestPrevScore + curr.confidence;
+      dpPrev[i][c] = bestPrevPtr;
+
+      if (dpScore[i][c] > bestGlobalScore) {
+        bestGlobalScore = dpScore[i][c];
+        bestGlobalEnd = { itemIdx: i, candIdx: c };
+      }
+    }
+  }
+
+  const picked: ExplanationAnchor[] = [];
+  let cursor = bestGlobalEnd;
+  while (cursor) {
+    picked.push(candLists[cursor.itemIdx][cursor.candIdx].anchor);
+    cursor = dpPrev[cursor.itemIdx][cursor.candIdx];
+  }
+
+  picked.reverse();
+  picked.sort((a, b) => a.numericNo - b.numericNo);
+  return picked;
+}
+
+/**
+ * Computes clean bounding heights for a section's Explanation anchors so highlight flashes frame each block.
+ */
+function finalizeExplanationHeights(explanations: ExplanationAnchor[]): void {
+  const byPage = new Map<number, ExplanationAnchor[]>();
+  for (const exp of explanations) {
+    const list = byPage.get(exp.page) || [];
+    list.push(exp);
+    byPage.set(exp.page, list);
+  }
+
+  for (const pageExps of byPage.values()) {
+    pageExps.sort((a, b) => a.y - b.y);
+    for (let idx = 0; idx < pageExps.length; idx++) {
+      const curr = pageExps[idx];
+      const nextExp = pageExps[idx + 1];
+      const bottomY = nextExp
+        ? nextExp.y - 8
+        : Math.min(curr.pageHeight * 0.92, curr.y + 185);
+      const computedHeight = Math.max(44, bottomY - curr.y);
+      curr.height = computedHeight;
+      curr.heightNorm = computedHeight / curr.pageHeight;
+    }
+  }
+}
+
+/**
+ * Multi-signal Explanation-to-Question mapping engine for a section:
+ * 1. Locates the post-Answer-Key (or post-Explanation-heading) Explanation Zone.
+ * 2. Combines explicit explanation headers ("Solution for Question n", "Explanation n"),
+ *    repeated question-stem similarity matching, post-key numbered headers with indicator verification,
+ *    and sequential unnumbered marker fallback.
+ * 3. Resolves candidate ambiguity with globally optimal monotonic DP.
+ * 4. Falls back to inline/interleaved explanations between consecutive questions when needed.
+ */
+function extractSectionExplanations(
+  lines: PageLine[],
+  section: ParsedSection,
+  firstAnswerBlockLineIndex: number,
+  lastAnswerTableLineIndex: number,
+  questionLineIndexByNum: Map<number, number>,
+  calibration?: SectionCalibrationProfile
+): {
+  explanations: ExplanationAnchor[];
+  explanationStartPage?: number;
+} {
+  const expectedSet = new Set<number>();
+  for (const q of section.questions) expectedSet.add(q.numericNo);
+  for (const a of section.answers) expectedSet.add(a.numericNo);
+  const expectedNums = Array.from(expectedSet).sort((a, b) => a - b);
+  if (expectedNums.length === 0 || lines.length === 0) {
+    return { explanations: [] };
+  }
+
+  const answerByNum = new Map<number, string>();
+  for (const a of section.answers) {
+    answerByNum.set(a.numericNo, a.answer.toUpperCase());
+  }
+
+  // Build question stem content fingerprints from the Question Zone
+  const stemTokensByNum = new Map<number, Set<string>>();
+  for (const q of section.questions) {
+    const qIdx = questionLineIndexByNum.get(q.numericNo);
+    if (qIdx === undefined) continue;
+    const l0 = lines[qIdx];
+    const l1 = lines[qIdx + 1];
+    const combined =
+      l1 && l1.page === l0.page && l1.y - l0.y < l0.fontSize * 2.6
+        ? `${l0.text} ${l1.text}`
+        : l0.text;
+    const tokens = extractStemContentTokens(combined);
+    if (tokens.size >= 3) {
+      stemTokensByNum.set(q.numericNo, tokens);
+    }
+  }
+
+  const explanationSample = calibration?.explanationSample;
+  const customIndicatorPhrase = calibration?.correctAnswerSample?.indicatorPhrase;
+
+  // Determine where the Post-Key / Post-Question Explanation Zone begins
+  let explanationZoneStart = -1;
+  let explanationStartPage: number | undefined;
+
+  if (lastAnswerTableLineIndex >= 0 && lastAnswerTableLineIndex + 1 < lines.length) {
+    explanationZoneStart = lastAnswerTableLineIndex + 1;
+    explanationStartPage = lines[explanationZoneStart]?.page;
+  } else {
+    // Look for a standalone Explanation section heading after the first detected question
+    const firstQIdx =
+      questionLineIndexByNum.size > 0
+        ? Math.min(...Array.from(questionLineIndexByNum.values()))
+        : 0;
+    for (let i = firstQIdx + 1; i < lines.length; i++) {
+      if (matchesExplanationStart(lines[i], explanationSample, true)) {
+        explanationZoneStart = i + 1;
+        explanationStartPage = lines[i].page;
+        break;
+      }
+    }
+  }
+
+  const candidatesByNum = new Map<number, CandidateExplanationAnchor[]>();
+  const addCandidate = (
+    num: number,
+    line: PageLine,
+    lineIndex: number,
+    confidence: number,
+    matchSource: ExplanationAnchor['matchSource']
+  ) => {
+    const topY = Math.max(0, line.y - line.fontSize * 1.1);
+    const preview = line.text.trim().slice(0, 90);
+    const anchor: ExplanationAnchor = {
+      qNo: String(num),
+      numericNo: num,
+      page: line.page,
+      x: line.x,
+      y: topY,
+      height: 140,
+      pageWidth: line.pageWidth,
+      pageHeight: line.pageHeight,
+      yNorm: topY / line.pageHeight,
+      heightNorm: 140 / line.pageHeight,
+      sectionId: section.id,
+      preview,
+      matchSource,
+    };
+    const list = candidatesByNum.get(num) || [];
+    // Deduplicate candidates on the same line (keep higher confidence)
+    const sameLine = list.find((c) => c.lineIndex === lineIndex);
+    if (sameLine) {
+      if (confidence > sameLine.confidence) {
+        sameLine.confidence = confidence;
+        sameLine.anchor = anchor;
+      }
+      return;
+    }
+    list.push({ anchor, confidence, lineIndex });
+    candidatesByNum.set(num, list);
+  };
+
+  const unnumberedMarkers: Array<{ line: PageLine; lineIndex: number }> = [];
+
+  // Pass 1: Scan the Post-Key / Post-Question Explanation Zone
+  if (explanationZoneStart >= 0 && explanationZoneStart < lines.length) {
+    for (let i = explanationZoneStart; i < lines.length; i++) {
+      const line = lines[i];
+      const nextLine = lines[i + 1];
+      const text = line.text.trim();
+      if (!text) continue;
+
+      // Skip standalone section-wide "Explanations" / "Detailed Solutions" banner line
+      if (
+        matchesExplanationStart(line, explanationSample, true) &&
+        !/\d/.test(text) &&
+        text.split(/\s+/).length <= 4
+      ) {
+        if (!explanationStartPage) explanationStartPage = line.page;
+        continue;
+      }
+
+      const xRatio = line.x / Math.max(1, line.pageWidth);
+      const isLeftAligned = xRatio <= 0.3 || (xRatio >= 0.45 && xRatio <= 0.58);
+      const matchesCalibratedExpl = Boolean(
+        explanationSample && matchesCalibratedStyle(line, explanationSample, false)
+      );
+
+      // Helper: look ahead 0..4 lines for an answer indicator or explanation cue
+      const lookaheadContext = (): {
+        hasAnswerCue: boolean;
+        matchesExpectedAnsFor: (n: number) => boolean;
+        hasExplanationWord: boolean;
+      } => {
+        let hasAnswerCue = false;
+        let hasExplanationWord = false;
+        const foundAnswers = new Set<string>();
+        for (let k = 0; k <= 4 && i + k < lines.length; k++) {
+          const lk = lines[i + k];
+          if (k > 0 && lk.page !== line.page && lk.page > line.page + 1) break;
+          const t = lk.text.trim();
+          if (UNNUMBERED_EXPL_MARKER_RE.test(t) || /\b(?:explanation|solution|rationale)\b/i.test(t)) {
+            hasExplanationWord = true;
+          }
+          const ind = extractCorrectAnswerIndicator(lk, customIndicatorPhrase);
+          if (ind) {
+            hasAnswerCue = true;
+            foundAnswers.add(ind.answer.toUpperCase());
+          }
+        }
+        return {
+          hasAnswerCue,
+          hasExplanationWord,
+          matchesExpectedAnsFor: (n: number) => {
+            const expAns = answerByNum.get(n);
+            return Boolean(expAns && foundAnswers.has(expAns));
+          },
+        };
+      };
+
+      // Signal 1: Explicit Explanation Header ("Solution for Question 1", "Explanation 1:", "Q1 Solution")
+      const explicitMatch = text.match(EXPLICIT_EXPL_NUM_RE);
+      if (explicitMatch) {
+        const rawNum = explicitMatch[1] || explicitMatch[2];
+        const num = parseInt(rawNum, 10);
+        if (expectedSet.has(num)) {
+          const ctx = lookaheadContext();
+          const bonus =
+            (line.isBold ? 1.2 : 0) +
+            (matchesCalibratedExpl ? 1.8 : 0) +
+            (ctx.matchesExpectedAnsFor(num) ? 1.5 : 0);
+          addCandidate(num, line, i, 10.5 + bonus, 'explicit-header');
+          continue;
+        }
+      }
+
+      // Signal 1b: Explicit "Question n" / "Q. n" header inside the Explanation Zone (e.g. Prepladder)
+      const zoneQMatch = isLeftAligned ? text.match(EXPLANATION_ZONE_Q_HEADER_RE) : null;
+      if (zoneQMatch && !extractStrictAnswerPairs(line)) {
+        const num = parseInt(zoneQMatch[1], 10);
+        if (expectedSet.has(num)) {
+          const ctx = lookaheadContext();
+          const bonus =
+            (line.isBold ? 1.2 : 0) +
+            (matchesCalibratedExpl ? 1.5 : 0) +
+            (ctx.hasAnswerCue ? 1.5 : 0) +
+            (ctx.hasExplanationWord ? 1.0 : 0) +
+            (ctx.matchesExpectedAnsFor(num) ? 1.5 : 0);
+          addCandidate(num, line, i, 9.5 + bonus, 'explicit-header');
+          continue;
+        }
+      }
+
+      // Signal 2: Numbered Explanation Header after Answer Key ("1. Correct Option...", "1) ...", "(1) ...")
+      if (isLeftAligned && !extractStrictAnswerPairs(line)) {
+        const qHit = detectQuestionOnLine(line, nextLine);
+        if (qHit && expectedSet.has(qHit.numericNo)) {
+          const ctx = lookaheadContext();
+          const marginBonus = xRatio <= 0.18 || (xRatio >= 0.47 && xRatio <= 0.54) ? 1.5 : 0;
+          const styleBonus = (line.isBold ? 1.5 : 0) + (matchesCalibratedExpl ? 2.0 : 0);
+          const cueBonus =
+            (ctx.hasAnswerCue ? 2.0 : 0) +
+            (ctx.hasExplanationWord ? 1.0 : 0) +
+            (ctx.matchesExpectedAnsFor(qHit.numericNo) ? 1.8 : 0);
+          const proseBonus = text.length >= 34 ? 0.8 : 0;
+          const base = qHit.hasExplicitPrefix ? 8.0 : 5.5;
+          addCandidate(
+            qHit.numericNo,
+            line,
+            i,
+            base + marginBonus + styleBonus + cueBonus + proseBonus,
+            'numbered-after-key'
+          );
+        }
+      }
+
+      // Signal 3: Repeated Question Stem Match inside Explanation Zone
+      if (stemTokensByNum.size > 0 && text.length >= 22) {
+        const combined =
+          nextLine && nextLine.page === line.page && nextLine.y - line.y < line.fontSize * 2.6
+            ? `${text} ${nextLine.text.trim()}`
+            : text;
+        const candTokens = extractStemContentTokens(combined);
+        if (candTokens.size >= 3) {
+          let bestNum: number | null = null;
+          let bestOverlap = 0;
+          for (const [qNum, qTokens] of stemTokensByNum.entries()) {
+            const overlap = computeStemTokenOverlap(qTokens, candTokens);
+            if (overlap >= 0.62 && overlap > bestOverlap) {
+              bestOverlap = overlap;
+              bestNum = qNum;
+            }
+          }
+          if (bestNum !== null) {
+            // Anchor on the preceding line if it's a Question/Solution header for the same number
+            const prevLine = lines[i - 1];
+            const usePrev =
+              prevLine &&
+              prevLine.page === line.page &&
+              line.y - prevLine.y < line.fontSize * 3 &&
+              (EXPLICIT_EXPL_NUM_RE.test(prevLine.text.trim()) ||
+                EXPLANATION_ZONE_Q_HEADER_RE.test(prevLine.text.trim()));
+            const anchorLine = usePrev ? prevLine : line;
+            const anchorIdx = usePrev ? i - 1 : i;
+            addCandidate(bestNum, anchorLine, anchorIdx, 8.8 + bestOverlap * 2, 'stem-match');
+          }
+        }
+      }
+
+      // Signal 4: Collect unnumbered standalone Explanation / Solution markers as sequential fallback
+      if (
+        (UNNUMBERED_EXPL_MARKER_RE.test(text) || matchesCalibratedExpl) &&
+        !/\b\d{1,3}\s*[.)]/.test(text.slice(0, 12))
+      ) {
+        const lastMarker = unnumberedMarkers[unnumberedMarkers.length - 1];
+        if (!lastMarker || i - lastMarker.lineIndex >= 3) {
+          unnumberedMarkers.push({ line, lineIndex: i });
+        }
+      }
+    }
+  }
+
+  // Resolve optimal monotonic Explanation chain via DP
+  let explanations = selectBestExplanationAnchors(expectedNums, candidatesByNum);
+  const matchedNums = new Set(explanations.map((e) => e.numericNo));
+
+  // Signal 4b: Sequential fallback for unnumbered "Explanation:" blocks in the Explanation Zone
+  if (unnumberedMarkers.length > 0 && matchedNums.size < expectedNums.length) {
+    if (
+      matchedNums.size === 0 &&
+      unnumberedMarkers.length >= Math.min(2, expectedNums.length) &&
+      unnumberedMarkers.length <= expectedNums.length + 2
+    ) {
+      const count = Math.min(unnumberedMarkers.length, expectedNums.length);
+      for (let idx = 0; idx < count; idx++) {
+        const n = expectedNums[idx];
+        const m = unnumberedMarkers[idx];
+        const topY = Math.max(0, m.line.y - m.line.fontSize * 1.1);
+        explanations.push({
+          qNo: String(n),
+          numericNo: n,
+          page: m.line.page,
+          x: m.line.x,
+          y: topY,
+          height: 140,
+          pageWidth: m.line.pageWidth,
+          pageHeight: m.line.pageHeight,
+          yNorm: topY / m.line.pageHeight,
+          heightNorm: 140 / m.line.pageHeight,
+          sectionId: section.id,
+          preview: m.line.text.trim().slice(0, 90),
+          matchSource: 'sequential-fallback',
+        });
+        matchedNums.add(n);
+      }
+    }
+  }
+
+  // Pass 2: Inline / Interleaved Explanation Fallback (strictly between Question n and Question n+1)
+  if (matchedNums.size < section.questions.length && questionLineIndexByNum.size > 0) {
+    const orderedQEntries = section.questions
+      .map((q) => ({ q, lineIndex: questionLineIndexByNum.get(q.numericNo) }))
+      .filter((item): item is { q: QuestionAnchor; lineIndex: number } => item.lineIndex !== undefined)
+      .sort((a, b) => a.lineIndex - b.lineIndex);
+
+    for (let idx = 0; idx < orderedQEntries.length; idx++) {
+      const { q, lineIndex: startIdx } = orderedQEntries[idx];
+      if (matchedNums.has(q.numericNo)) continue;
+      const nextQLineIdx = orderedQEntries[idx + 1]?.lineIndex ?? firstAnswerBlockLineIndex;
+      const endIdx = Math.min(lines.length, nextQLineIdx);
+
+      for (let i = startIdx + 1; i < endIdx; i++) {
+        const line = lines[i];
+        const text = line.text.trim();
+        if (!text) continue;
+        const isInlineMarker =
+          UNNUMBERED_EXPL_MARKER_RE.test(text) ||
+          matchesExplanationStart(line, explanationSample, false) ||
+          (explanationSample && matchesCalibratedStyle(line, explanationSample, false));
+        if (isInlineMarker) {
+          const topY = Math.max(0, line.y - line.fontSize * 1.1);
+          explanations.push({
+            qNo: String(q.numericNo),
+            numericNo: q.numericNo,
+            page: line.page,
+            x: line.x,
+            y: topY,
+            height: 120,
+            pageWidth: line.pageWidth,
+            pageHeight: line.pageHeight,
+            yNorm: topY / line.pageHeight,
+            heightNorm: 120 / line.pageHeight,
+            sectionId: section.id,
+            preview: text.slice(0, 90),
+            matchSource: 'inline-after-question',
+          });
+          matchedNums.add(q.numericNo);
+          break;
+        }
+      }
+    }
+  }
+
+  explanations.sort((a, b) => a.numericNo - b.numericNo);
+  finalizeExplanationHeights(explanations);
+
+  if (!explanationStartPage && explanations.length > 0) {
+    explanationStartPage = explanations[0].page;
+  }
+
+  return { explanations, explanationStartPage };
+}
+
+/**
+ * Matches back-of-book grouped Explanations to sections that didn't have inline/post-key explanations.
+ */
+function matchGroupedBackOfBookExplanations(
+  sections: ParsedSection[],
+  allPageLines: PageLine[][],
+  tocPages: Set<number>,
+  calibration?: SectionCalibrationProfile
+): void {
+  const missingSections = sections.filter((s) => (s.explanations?.length ?? 0) === 0);
+  if (missingSections.length === 0 || sections.length === 0) return;
+
+  const totalPages = allPageLines.length;
+  const lastSecStart = sections[sections.length - 1].startPage;
+  let globalExplStartPage: number | null = null;
+
+  if (calibration?.explanationSample && calibration.explanationSample.page >= lastSecStart) {
+    globalExplStartPage = calibration.explanationSample.page;
+  }
+
+  if (globalExplStartPage === null) {
+    for (let p = lastSecStart; p <= totalPages; p++) {
+      if (tocPages.has(p)) continue;
+      for (const line of allPageLines[p - 1] || []) {
+        if (matchesExplanationStart(line, calibration?.explanationSample, true)) {
+          globalExplStartPage = p;
+          break;
+        }
+      }
+      if (globalExplStartPage !== null) break;
+    }
+  }
+
+  if (globalExplStartPage === null) return;
+
+  const sectionNorms = sections.map((s) => ({
+    section: s,
+    norm: normalizeTitleForMatch(s.title),
+  }));
+
+  const backLinesBySection = new Map<string, PageLine[]>();
+  let currentTarget: ParsedSection | null = null;
+
+  for (let p = globalExplStartPage; p <= totalPages; p++) {
+    if (tocPages.has(p)) continue;
+    for (const line of allPageLines[p - 1] || []) {
+      if (isRunningHeaderOrFooter(line)) continue;
+      const text = line.text.trim();
+      if (!text) continue;
+
+      if (text.length >= 4 && text.length <= 120) {
+        let bestSec: ParsedSection | null = null;
+        let bestSim = 0;
+        for (const sn of sectionNorms) {
+          const sim = computeTitleSimilarity(sn.norm, text);
+          if (sim >= 0.72 && sim > bestSim) {
+            bestSim = sim;
+            bestSec = sn.section;
+          }
+        }
+        if (bestSec) {
+          currentTarget = bestSec;
+          continue;
+        }
+      }
+
+      if (currentTarget && (currentTarget.explanations?.length ?? 0) === 0) {
+        const list = backLinesBySection.get(currentTarget.id) || [];
+        list.push(line);
+        backLinesBySection.set(currentTarget.id, list);
+      }
+    }
+  }
+
+  for (const sec of missingSections) {
+    const groupedLines = backLinesBySection.get(sec.id);
+    if (!groupedLines || groupedLines.length === 0) continue;
+    const { explanations, explanationStartPage } = extractSectionExplanations(
+      groupedLines,
+      sec,
+      0,
+      -1,
+      new Map(),
+      calibration
+    );
+    if (explanations.length > 0) {
+      sec.explanations = explanations.map((e) => ({ ...e, matchSource: 'back-of-book' }));
+      sec.explanationStartPage = explanationStartPage;
+    }
+  }
+}
+
+/**
+ * Establishes canonical 3-way links between Question n (`QuestionAnchor`),
+ * Answer Key n (`AnswerKeyEntry`), and Explanation n (`ExplanationAnchor`)
  * across all sections, using `numericNo` (`n`) as the primary identifier.
  * Also performs smart cross-section fallback for continuous numbering or boundary spillover.
  */
@@ -1746,6 +2488,9 @@ export function linkSectionQuestionsAndAnswers(sections: ParsedSection[]): Parse
         sectionId: sec.id,
         linkedAnswer: undefined,
         linkedAnswerSectionId: undefined,
+        linkedExplanationPage: undefined,
+        linkedExplanationYNorm: undefined,
+        linkedExplanationSectionId: undefined,
       }))
       .sort((a, b) => a.numericNo - b.numericNo),
     answers: sec.answers
@@ -1756,16 +2501,36 @@ export function linkSectionQuestionsAndAnswers(sections: ParsedSection[]): Parse
         linkedPage: undefined,
         linkedYNorm: undefined,
         linkedSectionId: undefined,
+        linkedExplanationPage: undefined,
+        linkedExplanationYNorm: undefined,
+        linkedExplanationSectionId: undefined,
+      }))
+      .sort((a, b) => a.numericNo - b.numericNo),
+    explanations: (sec.explanations ?? [])
+      .map((e) => ({
+        ...e,
+        qNo: String(e.numericNo),
+        sectionId: sec.id,
+        linkedQuestionPage: undefined,
+        linkedQuestionYNorm: undefined,
+        linkedQuestionSectionId: undefined,
       }))
       .sort((a, b) => a.numericNo - b.numericNo),
   }));
 
-  // Pass 1: Same-section exact Question n <-> Answer Key n linking
+  // Pass 1: Same-section exact Question n <-> Answer Key n <-> Explanation n linking
   for (const sec of cloned) {
     const qByNum = new Map<number, QuestionAnchor>();
     for (const q of sec.questions) {
       if (!qByNum.has(q.numericNo)) {
         qByNum.set(q.numericNo, q);
+      }
+    }
+
+    const expByNum = new Map<number, ExplanationAnchor>();
+    for (const exp of sec.explanations ?? []) {
+      if (!expByNum.has(exp.numericNo)) {
+        expByNum.set(exp.numericNo, exp);
       }
     }
 
@@ -1777,6 +2542,24 @@ export function linkSectionQuestionsAndAnswers(sections: ParsedSection[]): Parse
         ans.linkedSectionId = sec.id;
         q.linkedAnswer = ans.answer;
         q.linkedAnswerSectionId = sec.id;
+      }
+      const exp = expByNum.get(ans.numericNo);
+      if (exp) {
+        ans.linkedExplanationPage = exp.page;
+        ans.linkedExplanationYNorm = exp.yNorm;
+        ans.linkedExplanationSectionId = sec.id;
+      }
+    }
+
+    for (const q of sec.questions) {
+      const exp = expByNum.get(q.numericNo);
+      if (exp) {
+        q.linkedExplanationPage = exp.page;
+        q.linkedExplanationYNorm = exp.yNorm;
+        q.linkedExplanationSectionId = sec.id;
+        exp.linkedQuestionPage = q.page;
+        exp.linkedQuestionYNorm = q.yNorm;
+        exp.linkedQuestionSectionId = sec.id;
       }
     }
   }
@@ -1790,6 +2573,10 @@ export function linkSectionQuestionsAndAnswers(sections: ParsedSection[]): Parse
     number,
     Array<{ sec: ParsedSection; a: AnswerKeyEntry }>
   >();
+  const globalExplanationsByNum = new Map<
+    number,
+    Array<{ sec: ParsedSection; e: ExplanationAnchor }>
+  >();
 
   for (const sec of cloned) {
     for (const q of sec.questions) {
@@ -1802,72 +2589,118 @@ export function linkSectionQuestionsAndAnswers(sections: ParsedSection[]): Parse
       list.push({ sec, a });
       globalAnswersByNum.set(a.numericNo, list);
     }
+    for (const e of sec.explanations ?? []) {
+      const list = globalExplanationsByNum.get(e.numericNo) || [];
+      list.push({ sec, e });
+      globalExplanationsByNum.set(e.numericNo, list);
+    }
   }
 
   // Pass 2: Cross-section unique or adjacent Question n fallback for any remaining unlinked answers
   for (const sec of cloned) {
     for (const ans of sec.answers) {
-      if (ans.linkedPage !== undefined) continue;
-      const candidates = globalQuestionsByNum.get(ans.numericNo);
-      if (!candidates || candidates.length === 0) continue;
+      if (ans.linkedPage === undefined) {
+        const candidates = globalQuestionsByNum.get(ans.numericNo);
+        if (candidates && candidates.length > 0) {
+          let chosen: { sec: ParsedSection; q: QuestionAnchor } | undefined;
+          if (candidates.length === 1) {
+            chosen = candidates[0];
+          } else {
+            const unlinked = candidates
+              .filter((c) => !c.q.linkedAnswer)
+              .sort(
+                (a, b) =>
+                  Math.abs(a.sec.index - sec.index) - Math.abs(b.sec.index - sec.index)
+              );
+            if (unlinked.length > 0 && Math.abs(unlinked[0].sec.index - sec.index) <= 1) {
+              chosen = unlinked[0];
+            }
+          }
 
-      let chosen: { sec: ParsedSection; q: QuestionAnchor } | undefined;
-      if (candidates.length === 1) {
-        chosen = candidates[0];
-      } else {
-        // Prefer an unlinked question in the closest section
-        const unlinked = candidates
-          .filter((c) => !c.q.linkedAnswer)
-          .sort(
-            (a, b) =>
-              Math.abs(a.sec.index - sec.index) - Math.abs(b.sec.index - sec.index)
-          );
-        if (unlinked.length > 0 && Math.abs(unlinked[0].sec.index - sec.index) <= 1) {
-          chosen = unlinked[0];
+          if (chosen) {
+            ans.linkedPage = chosen.q.page;
+            ans.linkedYNorm = chosen.q.yNorm;
+            ans.linkedSectionId = chosen.sec.id;
+            if (!chosen.q.linkedAnswer) {
+              chosen.q.linkedAnswer = ans.answer;
+              chosen.q.linkedAnswerSectionId = sec.id;
+            }
+          }
         }
       }
 
-      if (chosen) {
-        ans.linkedPage = chosen.q.page;
-        ans.linkedYNorm = chosen.q.yNorm;
-        ans.linkedSectionId = chosen.sec.id;
-        if (!chosen.q.linkedAnswer) {
-          chosen.q.linkedAnswer = ans.answer;
-          chosen.q.linkedAnswerSectionId = sec.id;
+      if (ans.linkedExplanationPage === undefined) {
+        const expCands = globalExplanationsByNum.get(ans.numericNo);
+        if (expCands && expCands.length === 1) {
+          ans.linkedExplanationPage = expCands[0].e.page;
+          ans.linkedExplanationYNorm = expCands[0].e.yNorm;
+          ans.linkedExplanationSectionId = expCands[0].sec.id;
         }
       }
     }
   }
 
-  // Pass 3: Cross-section fallback for any remaining unlinked questions
+  // Pass 3: Cross-section fallback for any remaining unlinked questions & explanations
   for (const sec of cloned) {
     for (const q of sec.questions) {
-      if (q.linkedAnswer !== undefined) continue;
-      const candidates = globalAnswersByNum.get(q.numericNo);
-      if (!candidates || candidates.length === 0) continue;
+      if (q.linkedAnswer === undefined) {
+        const candidates = globalAnswersByNum.get(q.numericNo);
+        if (candidates && candidates.length > 0) {
+          let chosen: { sec: ParsedSection; a: AnswerKeyEntry } | undefined;
+          if (candidates.length === 1) {
+            chosen = candidates[0];
+          } else {
+            const unlinked = candidates
+              .filter((c) => c.a.linkedPage === undefined)
+              .sort(
+                (a, b) =>
+                  Math.abs(a.sec.index - sec.index) - Math.abs(b.sec.index - sec.index)
+              );
+            if (unlinked.length > 0 && Math.abs(unlinked[0].sec.index - sec.index) <= 1) {
+              chosen = unlinked[0];
+            }
+          }
 
-      let chosen: { sec: ParsedSection; a: AnswerKeyEntry } | undefined;
-      if (candidates.length === 1) {
-        chosen = candidates[0];
-      } else {
-        const unlinked = candidates
-          .filter((c) => c.a.linkedPage === undefined)
-          .sort(
-            (a, b) =>
-              Math.abs(a.sec.index - sec.index) - Math.abs(b.sec.index - sec.index)
-          );
-        if (unlinked.length > 0 && Math.abs(unlinked[0].sec.index - sec.index) <= 1) {
-          chosen = unlinked[0];
+          if (chosen) {
+            q.linkedAnswer = chosen.a.answer;
+            q.linkedAnswerSectionId = chosen.sec.id;
+            if (chosen.a.linkedPage === undefined) {
+              chosen.a.linkedPage = q.page;
+              chosen.a.linkedYNorm = q.yNorm;
+              chosen.a.linkedSectionId = sec.id;
+            }
+          }
         }
       }
 
-      if (chosen) {
-        q.linkedAnswer = chosen.a.answer;
-        q.linkedAnswerSectionId = chosen.sec.id;
-        if (chosen.a.linkedPage === undefined) {
-          chosen.a.linkedPage = q.page;
-          chosen.a.linkedYNorm = q.yNorm;
-          chosen.a.linkedSectionId = sec.id;
+      if (q.linkedExplanationPage === undefined) {
+        const expCands = globalExplanationsByNum.get(q.numericNo);
+        if (expCands && expCands.length > 0) {
+          let chosen: { sec: ParsedSection; e: ExplanationAnchor } | undefined;
+          if (expCands.length === 1) {
+            chosen = expCands[0];
+          } else {
+            const unlinked = expCands
+              .filter((c) => c.e.linkedQuestionPage === undefined)
+              .sort(
+                (a, b) =>
+                  Math.abs(a.sec.index - sec.index) - Math.abs(b.sec.index - sec.index)
+              );
+            if (unlinked.length > 0 && Math.abs(unlinked[0].sec.index - sec.index) <= 1) {
+              chosen = unlinked[0];
+            }
+          }
+
+          if (chosen) {
+            q.linkedExplanationPage = chosen.e.page;
+            q.linkedExplanationYNorm = chosen.e.yNorm;
+            q.linkedExplanationSectionId = chosen.sec.id;
+            if (chosen.e.linkedQuestionPage === undefined) {
+              chosen.e.linkedQuestionPage = q.page;
+              chosen.e.linkedQuestionYNorm = q.yNorm;
+              chosen.e.linkedQuestionSectionId = sec.id;
+            }
+          }
         }
       }
     }
@@ -2125,7 +2958,8 @@ export async function parsePdfQuestionBank(
     const scanLimit = Math.min(totalPages, 25);
     let nonTocAfterToc = 0;
     for (let p = 1; p <= scanLimit; p++) {
-      if (isAutoTocPage(allPageLines[p - 1])) {
+      const isContinuation = tocPages.size > 0 && nonTocAfterToc === 0;
+      if (isAutoTocPage(allPageLines[p - 1], isContinuation)) {
         tocPages.add(p);
         nonTocAfterToc = 0;
       } else if (tocPages.size > 0) {
@@ -2162,6 +2996,7 @@ export async function parsePdfQuestionBank(
 
       for (const line of lines) {
         if (isRunningHeaderOrFooter(line)) continue;
+        if (isTocTableHeaderLine(line)) continue;
         const text = line.text.trim();
         if (text.length < 4 || text.length > 95) continue;
         if (matchesAnswerKeyHeading(line, calibration?.answerKeySample)) continue;
@@ -2183,7 +3018,7 @@ export async function parsePdfQuestionBank(
 
         if (isCalibratedTitle || isExplicitSection || isLargeHeading) {
           headingBoundaries.push({
-            title: text,
+            title: cleanSectionTitle(text),
             page: pageNum,
             y: Math.max(0, line.y - line.fontSize),
             pageHeight: line.pageHeight,
@@ -2250,6 +3085,7 @@ export async function parsePdfQuestionBank(
       endPage,
       questions: [],
       answers: [],
+      explanations: [],
     };
   });
 
@@ -2292,6 +3128,8 @@ export async function parsePdfQuestionBank(
   const sectionCandidates: Array<{
     candidatesByNum: Map<number, CandidateQuestionAnchor[]>;
     answerKeyStartCoords: Map<number, number>;
+    firstAnswerBlockLineIndex: number;
+    lastAnswerTableLineIndex: number;
   }> = [];
 
   for (let sIdx = 0; sIdx < sections.length; sIdx++) {
@@ -2364,7 +3202,12 @@ export async function parsePdfQuestionBank(
       candidatesByNum,
       new Set(section.answers.map((a) => a.numericNo))
     );
-    sectionCandidates.push({ candidatesByNum, answerKeyStartCoords });
+    sectionCandidates.push({
+      candidatesByNum,
+      answerKeyStartCoords,
+      firstAnswerBlockLineIndex: tableResult.firstAnswerBlockLineIndex,
+      lastAnswerTableLineIndex: tableResult.lastAnswerTableLineIndex,
+    });
   }
 
   // Step 6: If any TOC sections still need Answer Keys, match them from grouped back-of-book Answer Key sections
@@ -2383,12 +3226,30 @@ export async function parsePdfQuestionBank(
     }
   }
 
-  // Step 7: Reconcile question candidates against final section Answer Key n sets and refine bounding heights
+  // Step 7: Reconcile question candidates against final section Answer Key n sets, refine bounding heights,
+  // and map each section's Explanations to their canonical Question n
   for (let sIdx = 0; sIdx < sections.length; sIdx++) {
     const section = sections[sIdx];
-    const { candidatesByNum, answerKeyStartCoords } = sectionCandidates[sIdx];
+    const {
+      candidatesByNum,
+      answerKeyStartCoords,
+      firstAnswerBlockLineIndex,
+      lastAnswerTableLineIndex,
+    } = sectionCandidates[sIdx];
     const expectedAnswerNums = new Set(section.answers.map((a) => a.numericNo));
     section.questions = selectBestQuestionAnchors(candidatesByNum, expectedAnswerNums);
+
+    // Map each chosen Question n back to its exact line index for stem-matching & inline explanation fallback
+    const questionLineIndexByNum = new Map<number, number>();
+    for (const q of section.questions) {
+      const cands = candidatesByNum.get(q.numericNo) || [];
+      const exact = cands.find(
+        (c) => c.anchor.page === q.page && Math.abs(c.anchor.y - q.y) < 1
+      );
+      if (exact) {
+        questionLineIndexByNum.set(q.numericNo, exact.orderIndex);
+      }
+    }
 
     const byPage = new Map<number, QuestionAnchor[]>();
     for (const q of section.questions) {
@@ -2416,15 +3277,36 @@ export async function parsePdfQuestionBank(
         curr.heightNorm = computedHeight / curr.pageHeight;
       }
     }
+
+    // Step 7b: Multi-signal Explanation-to-Question mapping inside this section
+    const explResult = extractSectionExplanations(
+      sectionLines[sIdx],
+      section,
+      firstAnswerBlockLineIndex,
+      lastAnswerTableLineIndex,
+      questionLineIndexByNum,
+      calibration
+    );
+    section.explanations = explResult.explanations;
+    if (explResult.explanationStartPage) {
+      section.explanationStartPage = explResult.explanationStartPage;
+    }
   }
 
-  // Step 8: Bind canonical two-way Question n <-> Answer Key n references across all sections
+  // Step 7c: Back-of-book grouped Explanations fallback for sections without inline/post-key explanations
+  matchGroupedBackOfBookExplanations(sections, allPageLines, tocPages, calibration);
+
+  // Step 8: Bind canonical 3-way Question n <-> Answer Key n <-> Explanation n references across all sections
   const linkedSections = linkSectionQuestionsAndAnswers(sections);
 
   onProgress?.(100);
 
   const totalQuestions = linkedSections.reduce((sum, s) => sum + s.questions.length, 0);
   const totalAnswers = linkedSections.reduce((sum, s) => sum + s.answers.length, 0);
+  const totalExplanations = linkedSections.reduce(
+    (sum, s) => sum + (s.explanations?.length ?? 0),
+    0
+  );
 
   return {
     version: PARSER_VERSION,
@@ -2433,6 +3315,7 @@ export async function parsePdfQuestionBank(
     sections: linkedSections,
     totalQuestions,
     totalAnswers,
+    totalExplanations,
   };
 }
 

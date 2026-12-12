@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
   ChevronLeft,
-  ChevronUp,
   Contrast,
   Eraser,
   Hand,
@@ -11,6 +9,7 @@ import {
   Minus,
   PenTool,
   Plus,
+  Scissors,
   Trash2,
   Undo2,
 } from 'lucide-react';
@@ -34,6 +33,7 @@ import {
   AnswerKeyEntry,
   AppSettings,
   DocumentRecord,
+  ExplanationAnchor,
   ParsedDocumentMap,
   QuestionAnchor,
   SectionCalibrationProfile,
@@ -68,7 +68,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   // Page natural dimensions (at scale = 1.0)
   const [pageSizes, setPageSizes] = useState<Array<{ width: number; height: number }>>([]);
   const [zoom, setZoom] = useState<number>(docRecord.zoom || 1);
-  const [autoFitWidth, setAutoFitWidth] = useState<boolean>(false);
+  const [autoFitWidth, setAutoFitWidth] = useState<boolean>(true);
+  const [paneInnerWidth, setPaneInnerWidth] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(docRecord.lastScrollPage || 1);
   const [pageInput, setPageInput] = useState<string>(String(docRecord.lastScrollPage || 1));
 
@@ -93,12 +94,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [autoFollow, setAutoFollow] = useState<boolean>(settings.autoFollowSection);
   const [activeQNo, setActiveQNo] = useState<string | null>(null);
   const [activeQuestionKey, setActiveQuestionKey] = useState<string | null>(null);
+  const [activeExplanationKey, setActiveExplanationKey] = useState<string | null>(null);
   const [flashHighlight, setFlashHighlight] = useState<{
     page: number;
     qNo: string;
+    kind?: 'question' | 'explanation';
     nonce: number;
   } | null>(null);
   const [revealedKeys, setRevealedKeys] = useState<Set<string>>(() => new Set());
+  const [bookmarkedQuestions, setBookmarkedQuestions] = useState<string[]>(
+    docRecord.bookmarkedQuestions ?? []
+  );
+  const [showBookmarksOnly, setShowBookmarksOnly] = useState<boolean>(false);
+  const [bookmarkScope, setBookmarkScope] = useState<'all' | 'section'>('all');
   const [calibration, setCalibration] = useState<SectionCalibrationProfile>(
     docRecord.calibration ?? { tocRegions: [] }
   );
@@ -111,11 +119,63 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [annotationsByPage, setAnnotationsByPage] = useState<Record<number, AnnotationStroke[]>>(
     {}
   );
+  const [stylusDetected, setStylusDetected] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('keysplit_stylus_detected') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const markStylusDetected = useCallback(() => {
+    setStylusDetected((prev) => {
+      if (prev) return prev;
+      try {
+        sessionStorage.setItem('keysplit_stylus_detected', '1');
+      } catch {
+        // ignore storage errors
+      }
+      return true;
+    });
+  }, []);
+
+  // Automatically detect Apple Pencil / stylus hover or touch anywhere in the reader
+  useEffect(() => {
+    const onPointer = (e: PointerEvent) => {
+      if (e.pointerType === 'pen') {
+        markStylusDetected();
+      }
+    };
+    const onTouch = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i] as Touch & { touchType?: string };
+        if (t.touchType === 'stylus') {
+          markStylusDetected();
+          break;
+        }
+      }
+    };
+    window.addEventListener('pointerdown', onPointer, { passive: true });
+    window.addEventListener('pointermove', onPointer, { passive: true });
+    window.addEventListener('touchstart', onTouch, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', onPointer);
+      window.removeEventListener('pointermove', onPointer);
+      window.removeEventListener('touchstart', onTouch);
+    };
+  }, [markStylusDetected]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const scrollPaneRef = useRef<HTMLDivElement | null>(null);
   const pageWrapperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const pinchStateRef = useRef<{ initialDist: number; initialZoom: number } | null>(null);
+  const touchAxisLockRef = useRef<{
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    axis: 'x' | 'y' | null;
+    releasedAt: number;
+  } | null>(null);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const hasRestoredScrollRef = useRef<boolean>(false);
   const programmaticScrollLockUntilRef = useRef<number>(0);
@@ -191,13 +251,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           }
         }
 
-        // Fit width initially if zoom is default 1 and viewport is known
-        if (scrollPaneRef.current && docRecord.zoom === 1) {
-          const avail = scrollPaneRef.current.clientWidth - 48;
-          if (avail > 200) {
-            const fitScale = Math.min(1.6, Math.max(0.65, avail / vp1.width));
-            setZoom(Number(fitScale.toFixed(2)));
-          }
+        // Fit width immediately on initial load (floored so renderedW never exceeds pane width by even 1px)
+        if (scrollPaneRef.current) {
+          const cs = window.getComputedStyle(scrollPaneRef.current);
+          const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+          const avail = Math.max(200, Math.floor(scrollPaneRef.current.clientWidth - padX - 4));
+          const fitScale = Math.min(3.0, Math.max(0.5, Math.floor((avail / vp1.width) * 100) / 100));
+          setPaneInnerWidth(avail);
+          setZoom(fitScale);
         }
 
         setIsLoading(false);
@@ -414,8 +475,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [parsedMap]
   );
 
+  const bookmarkedSet = useMemo(() => new Set(bookmarkedQuestions), [bookmarkedQuestions]);
+
   // Unified ordered list of navigable questions across all sections keyed by canonical Question n
-  const navItems = useMemo(() => {
+  const allNavItems = useMemo(() => {
     const items: Array<{
       sectionId: string;
       sectionIndex: number;
@@ -456,6 +519,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return items;
   }, [sections]);
 
+  // When Bookmarks view is open, Prev/Next and J/K step cleanly through bookmarked questions
+  const navItems = useMemo(() => {
+    if (!showBookmarksOnly) return allNavItems;
+    return allNavItems.filter((item) => {
+      if (!bookmarkedSet.has(`${item.sectionId}:${item.numericNo}`)) return false;
+      if (bookmarkScope === 'section' && item.sectionId !== activeSectionId) return false;
+      return true;
+    });
+  }, [allNavItems, showBookmarksOnly, bookmarkedSet, bookmarkScope, activeSectionId]);
+
   const activeNumericNo = useMemo(() => {
     if (!activeQNo) return null;
     const parsed = parseInt(activeQNo, 10);
@@ -484,10 +557,43 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     return map;
   }, [sections]);
 
+  // Explanations indexed by page number for bidirectional Explanation <-> Question jump markers
+  const explanationsByPage = useMemo(() => {
+    const map = new Map<number, ExplanationAnchor[]>();
+    for (const sec of sections) {
+      for (const exp of sec.explanations ?? []) {
+        const list = map.get(exp.page) || [];
+        list.push(exp);
+        map.set(exp.page, list);
+      }
+    }
+    return map;
+  }, [sections]);
+
+  const cropTopFrac = settings.cropHeaderFooter
+    ? Math.max(0, Math.min(0.25, (settings.cropTopPct ?? 7) / 100))
+    : 0;
+  const cropBottomFrac = settings.cropHeaderFooter
+    ? Math.max(0, Math.min(0.25, (settings.cropBottomPct ?? 7) / 100))
+    : 0;
+  const visiblePageFrac = Math.max(0.5, 1 - cropTopFrac - cropBottomFrac);
+
   // Track current page, automatic section switching, and persist scroll position
   const handlePdfScroll = useCallback(() => {
     const pane = scrollPaneRef.current;
     if (!pane || pageSizes.length === 0) return;
+
+    // Preserve horizontal stability when a zoomed-in vertical finger swipe is active (including momentum)
+    const axisLock = touchAxisLockRef.current;
+    if (axisLock?.axis === 'y') {
+      if (axisLock.releasedAt === 0 || Date.now() - axisLock.releasedAt < 450) {
+        if (Math.abs(pane.scrollLeft - axisLock.startScrollLeft) > 0.5) {
+          pane.scrollLeft = axisLock.startScrollLeft;
+        }
+      } else {
+        touchAxisLockRef.current = null;
+      }
+    }
 
     const scrollTop = pane.scrollTop;
     const viewportProbeY = scrollTop + pane.clientHeight * 0.25;
@@ -502,7 +608,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const bottom = top + el.offsetHeight;
       if (viewportProbeY >= top && viewportProbeY <= bottom + 20) {
         detectedPage = p;
-        yNormInPage = Math.min(1, Math.max(0, (viewportProbeY - top) / Math.max(1, el.offsetHeight)));
+        const relY = Math.min(1, Math.max(0, (viewportProbeY - top) / Math.max(1, el.offsetHeight)));
+        yNormInPage = Math.min(1, Math.max(0, cropTopFrac + relY * visiblePageFrac));
         break;
       }
       if (top <= viewportProbeY) {
@@ -562,20 +669,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     docRecord.hash,
     zoom,
     onUpdateDocument,
+    cropTopFrac,
+    visiblePageFrac,
   ]);
 
   // Smooth jump to specific (page, yNorm) in left PDF pane
-  const scrollToPageY = useCallback((pageNumber: number, yNorm = 0) => {
-    const pane = scrollPaneRef.current;
-    const el = pageWrapperRefs.current.get(pageNumber);
-    if (!pane || !el) return;
-    programmaticScrollLockUntilRef.current = Date.now() + 750;
-    currentYNormRef.current = yNorm;
-    const targetTop = Math.max(0, el.offsetTop + yNorm * el.offsetHeight - 28);
-    pane.scrollTo({ top: targetTop, behavior: 'smooth' });
-    setCurrentPage(pageNumber);
-    setPageInput(String(pageNumber));
-  }, []);
+  const scrollToPageY = useCallback(
+    (pageNumber: number, yNorm = 0) => {
+      const pane = scrollPaneRef.current;
+      const el = pageWrapperRefs.current.get(pageNumber);
+      if (!pane || !el) return;
+      programmaticScrollLockUntilRef.current = Date.now() + 750;
+      currentYNormRef.current = yNorm;
+      const croppedRelY = Math.min(1, Math.max(0, (yNorm - cropTopFrac) / visiblePageFrac));
+      const targetTop = Math.max(0, el.offsetTop + croppedRelY * el.offsetHeight - 28);
+      pane.scrollTo({ top: targetTop, behavior: 'smooth' });
+      setCurrentPage(pageNumber);
+      setPageInput(String(pageNumber));
+    },
+    [cropTopFrac, visiblePageFrac]
+  );
 
   // Canonical Question n navigation: links both PDF Question n and Answer Key n in one place
   const navigateToQuestion = useCallback(
@@ -613,15 +726,26 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         setActiveSectionId(targetPanelSectionId);
       }
       setActiveQNo(qNoStr);
+      setActiveExplanationKey(null);
 
       if (qAnchor) {
         setActiveQuestionKey(`${qAnchor.page}:${qAnchor.qNo}`);
         scrollToPageY(qAnchor.page, qAnchor.yNorm);
-        setFlashHighlight({ page: qAnchor.page, qNo: qAnchor.qNo, nonce: Date.now() });
+        setFlashHighlight({
+          page: qAnchor.page,
+          qNo: qAnchor.qNo,
+          kind: 'question',
+          nonce: Date.now(),
+        });
       } else if (ansInSec?.linkedPage !== undefined) {
         setActiveQuestionKey(`${ansInSec.linkedPage}:${qNoStr}`);
         scrollToPageY(ansInSec.linkedPage, ansInSec.linkedYNorm ?? 0);
-        setFlashHighlight({ page: ansInSec.linkedPage, qNo: qNoStr, nonce: Date.now() });
+        setFlashHighlight({
+          page: ansInSec.linkedPage,
+          qNo: qNoStr,
+          kind: 'question',
+          nonce: Date.now(),
+        });
       } else {
         setActiveQuestionKey(null);
         scrollToPageY(sec.startPage, sec.startYNorm);
@@ -630,13 +754,194 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [sections, activeSectionId, scrollToPageY]
   );
 
+  // Canonical Explanation n navigation: resolves mapped ExplanationAnchor and scrolls PDF directly to it
+  const navigateToExplanation = useCallback(
+    (sectionId: string, numericNo: number) => {
+      const sec = sections.find((s) => s.id === sectionId) ?? sections[0];
+      if (!sec) return;
+
+      const qNoStr = String(numericNo);
+      const ansInSec = sec.answers.find((a) => a.numericNo === numericNo);
+      const qInSec = sec.questions.find((q) => q.numericNo === numericNo);
+
+      let expAnchor = sec.explanations?.find((e) => e.numericNo === numericNo);
+      const targetExpSecId =
+        ansInSec?.linkedExplanationSectionId ?? qInSec?.linkedExplanationSectionId;
+      if (!expAnchor && targetExpSecId) {
+        const linkedSec = sections.find((s) => s.id === targetExpSecId);
+        expAnchor = linkedSec?.explanations?.find((e) => e.numericNo === numericNo);
+      }
+      if (!expAnchor) {
+        const globalMatches: ExplanationAnchor[] = [];
+        for (const s of sections) {
+          const hit = s.explanations?.find((e) => e.numericNo === numericNo);
+          if (hit) globalMatches.push(hit);
+        }
+        if (globalMatches.length === 1) {
+          expAnchor = globalMatches[0];
+        }
+      }
+
+      const targetPanelSectionId = ansInSec
+        ? sec.id
+        : qInSec?.linkedAnswerSectionId ?? sec.id;
+
+      programmaticScrollLockUntilRef.current = Date.now() + 750;
+      if (targetPanelSectionId !== activeSectionId) {
+        setActiveSectionId(targetPanelSectionId);
+      }
+      setActiveQNo(qNoStr);
+      setActiveQuestionKey(null);
+
+      if (expAnchor) {
+        setActiveExplanationKey(`${expAnchor.page}:${expAnchor.qNo}`);
+        scrollToPageY(expAnchor.page, expAnchor.yNorm);
+        setFlashHighlight({
+          page: expAnchor.page,
+          qNo: expAnchor.qNo,
+          kind: 'explanation',
+          nonce: Date.now(),
+        });
+      } else {
+        const fallbackPage =
+          ansInSec?.linkedExplanationPage ??
+          qInSec?.linkedExplanationPage ??
+          sec.explanationStartPage;
+        const fallbackY =
+          ansInSec?.linkedExplanationYNorm ?? qInSec?.linkedExplanationYNorm ?? 0;
+        if (fallbackPage !== undefined) {
+          setActiveExplanationKey(`${fallbackPage}:${qNoStr}`);
+          scrollToPageY(fallbackPage, fallbackY);
+          setFlashHighlight({
+            page: fallbackPage,
+            qNo: qNoStr,
+            kind: 'explanation',
+            nonce: Date.now(),
+          });
+        }
+      }
+    },
+    [sections, activeSectionId, scrollToPageY]
+  );
+
   // Right-to-Left Jump: Tap Answer Key row n -> scroll left PDF to Question n & flash highlight border
   const handleClickAnswerRow = useCallback(
-    (entry: AnswerKeyEntry) => {
-      navigateToQuestion(entry.sectionId ?? activeSectionId, entry.numericNo);
+    (entry: AnswerKeyEntry, sectionIdOverride?: string) => {
+      navigateToQuestion(sectionIdOverride ?? entry.sectionId ?? activeSectionId, entry.numericNo);
     },
     [navigateToQuestion, activeSectionId]
   );
+
+  // Right-to-Left Jump: Tap Exp button on Answer Key row n -> scroll left PDF to mapped Explanation n
+  const handleClickExplanationRow = useCallback(
+    (entry: AnswerKeyEntry, sectionIdOverride?: string) => {
+      navigateToExplanation(
+        sectionIdOverride ?? entry.sectionId ?? activeSectionId,
+        entry.numericNo
+      );
+    },
+    [navigateToExplanation, activeSectionId]
+  );
+
+  // Toggle question bookmark and persist per-document in IndexedDB
+  const handleToggleBookmark = useCallback(
+    (sectionId: string, numericNo: number) => {
+      const key = `${sectionId}:${numericNo}`;
+      setBookmarkedQuestions((prev) => {
+        const exists = prev.includes(key);
+        const next = exists ? prev.filter((k) => k !== key) : [...prev, key];
+        updateDocumentMeta(docRecord.hash, { bookmarkedQuestions: next }).then((updated) => {
+          if (updated) onUpdateDocument(updated);
+        });
+        return next;
+      });
+    },
+    [docRecord.hash, onUpdateDocument]
+  );
+
+  // Hardware shortcut (B): Bookmark active question (or nearest visible question on current page)
+  const toggleActiveQuestionBookmark = useCallback(() => {
+    if (activeNumericNo !== null) {
+      handleToggleBookmark(activeSectionId, activeNumericNo);
+      return;
+    }
+
+    const currPos = currentPage + currentYNormRef.current;
+    let best: { sectionId: string; numericNo: number; dist: number } | null = null;
+    for (const sec of sections) {
+      for (const q of sec.questions) {
+        const dist = Math.abs(q.page + q.yNorm - currPos);
+        if (!best || dist < best.dist) {
+          best = {
+            sectionId: q.linkedAnswerSectionId ?? q.sectionId ?? sec.id,
+            numericNo: q.numericNo,
+            dist,
+          };
+        }
+      }
+    }
+
+    if (best) {
+      handleToggleBookmark(best.sectionId, best.numericNo);
+      setActiveSectionId(best.sectionId);
+      setActiveQNo(String(best.numericNo));
+    }
+  }, [activeNumericNo, activeSectionId, currentPage, sections, handleToggleBookmark]);
+
+  // Hardware shortcut (E): Toggle smoothly between the active Question n and its mapped Explanation n
+  const toggleQuestionExplanation = useCallback(() => {
+    if (activeNumericNo !== null) {
+      if (activeExplanationKey) {
+        navigateToQuestion(activeSectionId, activeNumericNo);
+      } else {
+        navigateToExplanation(activeSectionId, activeNumericNo);
+      }
+      return;
+    }
+
+    // No explicit active question yet: infer nearest visible Question or Explanation in viewport
+    const currPos = currentPage + currentYNormRef.current;
+    let bestExp: { sectionId: string; numericNo: number; dist: number } | null = null;
+    let bestQ: { sectionId: string; numericNo: number; dist: number } | null = null;
+
+    for (const sec of sections) {
+      for (const exp of sec.explanations ?? []) {
+        const dist = Math.abs(exp.page + exp.yNorm - currPos);
+        if (!bestExp || dist < bestExp.dist) {
+          bestExp = {
+            sectionId: exp.linkedQuestionSectionId ?? exp.sectionId ?? sec.id,
+            numericNo: exp.numericNo,
+            dist,
+          };
+        }
+      }
+      for (const q of sec.questions) {
+        if (q.linkedExplanationPage === undefined) continue;
+        const dist = Math.abs(q.page + q.yNorm - currPos);
+        if (!bestQ || dist < bestQ.dist) {
+          bestQ = {
+            sectionId: q.linkedExplanationSectionId ?? q.sectionId ?? sec.id,
+            numericNo: q.numericNo,
+            dist,
+          };
+        }
+      }
+    }
+
+    if (bestExp && (!bestQ || bestExp.dist < bestQ.dist) && bestExp.dist < 1.5) {
+      navigateToQuestion(bestExp.sectionId, bestExp.numericNo);
+    } else if (bestQ) {
+      navigateToExplanation(bestQ.sectionId, bestQ.numericNo);
+    }
+  }, [
+    activeNumericNo,
+    activeExplanationKey,
+    activeSectionId,
+    currentPage,
+    sections,
+    navigateToQuestion,
+    navigateToExplanation,
+  ]);
 
   // Left-to-Right Highlight: Tap Question n marker on PDF -> switch to linked Answer Key section & center row n
   const handleSelectQuestionOnPage = useCallback(
@@ -669,8 +974,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
       const canonicalQNo = String(anchor.numericNo);
       setActiveQNo(canonicalQNo);
+      setActiveExplanationKey(null);
       setActiveQuestionKey(`${anchor.page}:${canonicalQNo}`);
-      setFlashHighlight({ page: anchor.page, qNo: canonicalQNo, nonce: Date.now() });
+      setFlashHighlight({
+        page: anchor.page,
+        qNo: canonicalQNo,
+        kind: 'question',
+        nonce: Date.now(),
+      });
       if (!isRightOpen) {
         setIsRightOpen(true);
       }
@@ -737,6 +1048,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     (activeNavIndex === -1 ? true : activeNavIndex < navItems.length - 1);
 
   const questionPositionLabel = useMemo(() => {
+    if (showBookmarksOnly) {
+      if (navItems.length === 0) return '0 Saved';
+      if (activeNavIndex >= 0) {
+        return `Q${navItems[activeNavIndex].numericNo} · ${activeNavIndex + 1}/${navItems.length}`;
+      }
+      return `${navItems.length} Saved`;
+    }
     if (navItems.length === 0) return '—';
     const secItems = navItems.filter((item) => item.sectionId === activeSectionId);
     if (activeNumericNo !== null) {
@@ -747,7 +1065,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return `Q${activeNumericNo}`;
     }
     return secItems.length > 0 ? `${secItems.length} Qs` : `${navItems.length} Qs`;
-  }, [navItems, activeSectionId, activeNumericNo]);
+  }, [showBookmarksOnly, navItems, activeNavIndex, activeSectionId, activeNumericNo]);
 
   // Manual Section Dropdown Selection
   const handleSelectSection = useCallback(
@@ -948,6 +1266,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     handleUpdateStrokes(currentPage, []);
   }, [annotationsByPage, currentPage, handleUpdateStrokes]);
 
+  // Measure scroll pane inner content width (excluding padding + 4px border/subpixel buffer)
+  const measurePaneInnerWidth = useCallback(() => {
+    const pane = scrollPaneRef.current;
+    if (!pane) return 0;
+    const cs = window.getComputedStyle(pane);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    return Math.max(200, Math.floor(pane.clientWidth - padX - 4));
+  }, []);
+
+  const basePageWidth = pageSizes[0]?.width || 612;
+
   // Zoom controls
   const applyZoomValue = useCallback((next: number) => {
     const clamped = Math.min(3.0, Math.max(0.5, Number(next.toFixed(2))));
@@ -962,69 +1291,192 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [applyZoomValue]
   );
 
-  const computeFitWidthZoom = useCallback(() => {
-    const pane = scrollPaneRef.current;
-    const baseWidth = pageSizes[currentPage - 1]?.width || 612;
-    if (!pane) return;
-    const horizontalPadding = window.innerWidth >= 640 ? 48 : 32;
-    const avail = Math.max(200, pane.clientWidth - horizontalPadding);
-    applyZoomValue(avail / baseWidth);
-  }, [pageSizes, currentPage, applyZoomValue]);
+  const computeFitWidthZoom = useCallback(
+    (measuredAvail?: number) => {
+      const avail = measuredAvail ?? measurePaneInnerWidth();
+      if (avail <= 0) return;
+      // Floor to 2 decimals so rendered width NEVER exceeds paneInnerWidth by even 1px
+      const floored = Math.floor((avail / basePageWidth) * 100) / 100;
+      const clamped = Math.min(3.0, Math.max(0.5, floored));
+      setZoom(clamped);
+    },
+    [measurePaneInnerWidth, basePageWidth]
+  );
 
   const handleToggleFitWidth = useCallback(() => {
     setAutoFitWidth((prev) => {
       const next = !prev;
       if (next) {
-        computeFitWidthZoom();
+        const avail = measurePaneInnerWidth();
+        if (avail > 0) setPaneInnerWidth(avail);
+        computeFitWidthZoom(avail);
+        if (scrollPaneRef.current) {
+          scrollPaneRef.current.scrollLeft = 0;
+        }
       }
       return next;
     });
-  }, [computeFitWidthZoom]);
+  }, [measurePaneInnerWidth, computeFitWidthZoom]);
 
-  // Automatically refit PDF to screen/pane width whenever autoFitWidth is toggled ON
+  // Continuously observe scroll pane width so Fit-to-Width and horizontal-overflow locking stay exact
   useEffect(() => {
-    if (!autoFitWidth) return;
-    computeFitWidthZoom();
-
     const pane = scrollPaneRef.current;
-    if (!pane || typeof ResizeObserver === 'undefined') return;
+    if (!pane) return;
 
-    const ro = new ResizeObserver(() => {
-      computeFitWidthZoom();
-    });
+    const syncPaneWidth = () => {
+      const avail = measurePaneInnerWidth();
+      if (avail > 0) {
+        setPaneInnerWidth((prev) => (prev === avail ? prev : avail));
+        if (autoFitWidth) {
+          computeFitWidthZoom(avail);
+        }
+      }
+    };
+
+    syncPaneWidth();
+
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncPaneWidth);
     ro.observe(pane);
 
     return () => ro.disconnect();
-  }, [autoFitWidth, computeFitWidthZoom, isRightOpen]);
+  }, [autoFitWidth, measurePaneInnerWidth, computeFitWidthZoom, isRightOpen]);
 
-  // Two-finger Pinch-to-Zoom on iPadOS Safari
-  const handleTouchStartPdf = (e: React.TouchEvent) => {
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchStateRef.current = {
-        initialDist: Math.hypot(dx, dy),
-        initialZoom: zoom,
-      };
+  const maxRenderedWidth = useMemo(() => {
+    if (autoFitWidth) return 0;
+    let maxW = 0;
+    for (const s of pageSizes) {
+      const w = Math.floor(s.width * zoom);
+      if (w > maxW) maxW = w;
     }
-  };
+    return maxW;
+  }, [autoFitWidth, pageSizes, zoom]);
 
-  const handleTouchMovePdf = (e: React.TouchEvent) => {
-    if (e.touches.length === 2 && pinchStateRef.current) {
-      e.preventDefault();
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      if (pinchStateRef.current.initialDist > 10) {
-        const ratio = dist / pinchStateRef.current.initialDist;
-        adjustZoom(pinchStateRef.current.initialZoom * ratio);
+  const allowHorizontalScroll =
+    !autoFitWidth && paneInnerWidth > 0 && maxRenderedWidth > paneInnerWidth;
+
+  // Ensure zero stale horizontal scroll offset whenever pages fit horizontally in the pane
+  useEffect(() => {
+    if (!allowHorizontalScroll && scrollPaneRef.current && scrollPaneRef.current.scrollLeft !== 0) {
+      scrollPaneRef.current.scrollLeft = 0;
+    }
+  }, [allowHorizontalScroll]);
+
+  // Two-finger Pinch-to-Zoom + single-finger vertical-scroll axis lock on iPadOS Safari
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+  const allowHorizontalScrollRef = useRef<boolean>(allowHorizontalScroll);
+  allowHorizontalScrollRef.current = allowHorizontalScroll;
+
+  useEffect(() => {
+    const pane = scrollPaneRef.current;
+    if (!pane) return;
+
+    const getFingerTouches = (touches: TouchList) => {
+      const fingers: Touch[] = [];
+      let hasStylus = false;
+      for (let i = 0; i < touches.length; i++) {
+        const t = touches[i] as Touch & { touchType?: string };
+        if (t.touchType === 'stylus') {
+          hasStylus = true;
+        } else {
+          fingers.push(t);
+        }
       }
-    }
-  };
+      return { fingers, hasStylus };
+    };
 
-  const handleTouchEndPdf = () => {
-    pinchStateRef.current = null;
-  };
+    const onTouchStart = (e: TouchEvent) => {
+      const { fingers, hasStylus } = getFingerTouches(e.touches);
+      if (hasStylus) {
+        markStylusDetected();
+        pinchStateRef.current = null;
+        touchAxisLockRef.current = null;
+        return;
+      }
+      if (fingers.length === 2) {
+        const dx = fingers[0].clientX - fingers[1].clientX;
+        const dy = fingers[0].clientY - fingers[1].clientY;
+        pinchStateRef.current = {
+          initialDist: Math.hypot(dx, dy),
+          initialZoom: zoomRef.current,
+        };
+        touchAxisLockRef.current = null;
+      } else if (fingers.length === 1) {
+        pinchStateRef.current = null;
+        touchAxisLockRef.current = {
+          startX: fingers[0].clientX,
+          startY: fingers[0].clientY,
+          startScrollLeft: pane.scrollLeft,
+          axis: allowHorizontalScrollRef.current ? null : 'y',
+          releasedAt: 0,
+        };
+      } else {
+        pinchStateRef.current = null;
+        touchAxisLockRef.current = null;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const { fingers, hasStylus } = getFingerTouches(e.touches);
+      if (hasStylus) {
+        pinchStateRef.current = null;
+        touchAxisLockRef.current = null;
+        return;
+      }
+      if (fingers.length === 2 && pinchStateRef.current) {
+        e.preventDefault();
+        const dx = fingers[0].clientX - fingers[1].clientX;
+        const dy = fingers[0].clientY - fingers[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        if (pinchStateRef.current.initialDist > 10) {
+          const ratio = dist / pinchStateRef.current.initialDist;
+          adjustZoom(pinchStateRef.current.initialZoom * ratio);
+        }
+        return;
+      }
+      if (fingers.length === 1 && touchAxisLockRef.current) {
+        const lock = touchAxisLockRef.current;
+        if (!allowHorizontalScrollRef.current) {
+          lock.axis = 'y';
+          if (pane.scrollLeft !== 0) pane.scrollLeft = 0;
+          return;
+        }
+        if (lock.axis === null) {
+          const dx = Math.abs(fingers[0].clientX - lock.startX);
+          const dy = Math.abs(fingers[0].clientY - lock.startY);
+          if (dx > 6 || dy > 6) {
+            lock.axis = dy >= dx * 1.15 ? 'y' : 'x';
+          }
+        }
+        if (lock.axis === 'y' && Math.abs(pane.scrollLeft - lock.startScrollLeft) > 0.5) {
+          pane.scrollLeft = lock.startScrollLeft;
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const { fingers } = getFingerTouches(e.touches);
+      if (fingers.length < 2) {
+        pinchStateRef.current = null;
+      }
+      if (fingers.length === 0 && touchAxisLockRef.current) {
+        touchAxisLockRef.current.releasedAt = Date.now();
+      }
+    };
+
+    pane.addEventListener('touchstart', onTouchStart, { passive: true });
+    pane.addEventListener('touchmove', onTouchMove, { passive: false });
+    pane.addEventListener('touchend', onTouchEnd, { passive: true });
+    pane.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+    return () => {
+      pane.removeEventListener('touchstart', onTouchStart);
+      pane.removeEventListener('touchmove', onTouchMove);
+      pane.removeEventListener('touchend', onTouchEnd);
+      pane.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [adjustZoom, markStylusDetected]);
 
   // Trackpad Ctrl/Meta + Wheel zoom
   const handleWheelPdf = (e: React.WheelEvent) => {
@@ -1103,6 +1555,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         return;
       }
 
+      if ((key === 'e' || key === 'E') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleQuestionExplanation();
+        return;
+      }
+
+      if ((key === 'b' || key === 'B') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleActiveQuestionBookmark();
+        return;
+      }
+
       if (key === ' ') {
         e.preventDefault();
         onUpdateSettings({ spoilerMask: !settings.spoilerMask });
@@ -1152,6 +1616,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     selectionRole,
     navItems.length,
     stepQuestion,
+    toggleQuestionExplanation,
+    toggleActiveQuestionBookmark,
     settings.spoilerMask,
     onUpdateSettings,
     zoom,
@@ -1184,14 +1650,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }}
         aria-label="PDF Reader"
       >
-        {/* Reader Sub-Toolbar (44px) */}
-        <div className="h-11 shrink-0 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
-          {/* Page Jump + Zoom */}
-          <div className="flex items-center gap-1.5 shrink-0">
+        {/* Reader Sub-Toolbar (compact, zero-scroll, adapts cleanly to any pane width) */}
+        <div className="min-h-11 shrink-0 px-2 py-1 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+          {/* Page Jump + Zoom + View Toggles */}
+          <div className="flex flex-wrap items-center gap-1">
             <form onSubmit={handlePageJumpSubmit} className="flex items-center gap-1">
-              <span className="text-[11px] text-[var(--text-secondary)] hidden sm:inline">
-                Page
-              </span>
               <input
                 type="text"
                 inputMode="numeric"
@@ -1199,73 +1662,53 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 onChange={(e) => setPageInput(e.target.value)}
                 onBlur={() => setPageInput(String(currentPage))}
                 aria-label="Current page number"
-                className="w-11 h-8 px-1.5 text-center text-xs font-mono-tabular bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)]"
+                title="Current page (enter page number to jump)"
+                className="w-10 h-8 px-1 text-center text-xs font-mono-tabular bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)]"
               />
-              <span className="text-xs font-mono-tabular text-[var(--text-muted)]">
-                / {pageSizes.length || docRecord.pageCount}
+              <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
+                /{pageSizes.length || docRecord.pageCount}
               </span>
             </form>
 
-            <div className="h-5 w-px bg-[var(--border-subtle)] mx-1" aria-hidden="true" />
+            <div className="h-4 w-px bg-[var(--border-subtle)] mx-0.5" aria-hidden="true" />
 
-            <button
-              type="button"
-              onClick={() => stepQuestion(-1)}
-              disabled={!canPrevQuestion}
-              aria-label="Previous question"
-              title="Previous question (K / ↑)"
-              className="w-8 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
-            >
-              <ChevronUp className="w-4 h-4" strokeWidth={2} />
-            </button>
-            <button
-              type="button"
-              onClick={() => stepQuestion(1)}
-              disabled={!canNextQuestion}
-              aria-label="Next question"
-              title="Next question (J / ↓)"
-              className="w-8 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer"
-            >
-              <ChevronDown className="w-4 h-4" strokeWidth={2} />
-            </button>
+            <div className="flex items-center">
+              <button
+                type="button"
+                onClick={() => adjustZoom(zoom - 0.15)}
+                aria-label="Zoom out"
+                title="Zoom out (-)"
+                className="w-7 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
+              >
+                <Minus className="w-3.5 h-3.5" strokeWidth={2} />
+              </button>
+              <span className="text-[11px] font-mono-tabular font-medium text-[var(--text-primary)] min-w-[36px] text-center">
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => adjustZoom(zoom + 0.15)}
+                aria-label="Zoom in"
+                title="Zoom in (+)"
+                className="w-7 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+              </button>
+            </div>
 
-            <div className="h-5 w-px bg-[var(--border-subtle)] mx-1" aria-hidden="true" />
-
-            <button
-              type="button"
-              onClick={() => adjustZoom(zoom - 0.15)}
-              aria-label="Zoom out"
-              title="Zoom out (-)"
-              className="w-8 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
-            >
-              <Minus className="w-4 h-4" strokeWidth={2} />
-            </button>
-            <span className="text-xs font-mono-tabular font-medium text-[var(--text-primary)] min-w-[44px] text-center">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              onClick={() => adjustZoom(zoom + 0.15)}
-              aria-label="Zoom in"
-              title="Zoom in (+)"
-              className="w-8 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
-            >
-              <Plus className="w-4 h-4" strokeWidth={2} />
-            </button>
             <button
               type="button"
               onClick={handleToggleFitWidth}
               aria-pressed={autoFitWidth}
               aria-label="Toggle auto-fit page width"
               title={autoFitWidth ? 'Auto-fit width ON (0)' : 'Auto-fit width OFF (0)'}
-              className={`h-8 px-2 text-xs font-medium border flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+              className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
                 autoFitWidth
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                   : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
               }`}
             >
               <Maximize2 className="w-3.5 h-3.5" strokeWidth={2} />
-              <span className="hidden md:inline">Fit</span>
             </button>
 
             <button
@@ -1280,78 +1723,104 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   ? 'Document theme ON — click to keep original PDF colors and images'
                   : 'Document theme OFF — original PDF colors preserved (click to apply theme to pages)'
               }
-              className={`h-8 px-2 text-xs font-medium border flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
+              className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
                 settings.applyThemeToDocument
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                   : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
               }`}
             >
               <Contrast className="w-3.5 h-3.5" strokeWidth={2} />
-              <span className="hidden lg:inline">Page Theme</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({ cropHeaderFooter: !settings.cropHeaderFooter })
+              }
+              aria-pressed={settings.cropHeaderFooter}
+              aria-label="Toggle continuous sheet header and footer crop"
+              title={
+                settings.cropHeaderFooter
+                  ? 'Continuous Sheet ON — headers & footers cropped (adjust margins in Settings)'
+                  : 'Continuous Sheet OFF — click to crop page headers & footers for seamless flow'
+              }
+              className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
+                settings.cropHeaderFooter
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" strokeWidth={2} />
             </button>
           </div>
 
           {/* Apple Pencil / Freehand Annotation Tools */}
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setTool('pan')}
-              aria-pressed={tool === 'pan'}
-              title="Scroll & select questions (1)"
-              className={`h-8 px-2.5 flex items-center gap-1 text-xs border transition-colors cursor-pointer ${
-                tool === 'pan'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
-              }`}
-            >
-              <Hand className="w-4 h-4" strokeWidth={2} />
-            </button>
+          <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => setTool('pan')}
+                aria-pressed={tool === 'pan'}
+                aria-label="Scroll and select questions"
+                title="Scroll & select questions (1)"
+                className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
+                  tool === 'pan'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
+                }`}
+              >
+                <Hand className="w-4 h-4" strokeWidth={2} />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setTool('pen')}
-              aria-pressed={tool === 'pen'}
-              title="Freehand pen / Apple Pencil (2)"
-              className={`h-8 px-2.5 flex items-center gap-1 text-xs border transition-colors cursor-pointer ${
-                tool === 'pen'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
-              }`}
-            >
-              <PenTool className="w-4 h-4" strokeWidth={2} />
-            </button>
+              <button
+                type="button"
+                onClick={() => setTool('pen')}
+                aria-pressed={tool === 'pen'}
+                aria-label="Freehand pen"
+                title="Freehand pen / Apple Pencil (2)"
+                className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
+                  tool === 'pen'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
+                }`}
+              >
+                <PenTool className="w-4 h-4" strokeWidth={2} />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setTool('highlighter')}
-              aria-pressed={tool === 'highlighter'}
-              title="Highlighter (3)"
-              className={`h-8 px-2.5 flex items-center gap-1 text-xs border transition-colors cursor-pointer ${
-                tool === 'highlighter'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
-              }`}
-            >
-              <Highlighter className="w-4 h-4" strokeWidth={2} />
-            </button>
+              <button
+                type="button"
+                onClick={() => setTool('highlighter')}
+                aria-pressed={tool === 'highlighter'}
+                aria-label="Highlighter"
+                title="Highlighter (3)"
+                className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
+                  tool === 'highlighter'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
+                }`}
+              >
+                <Highlighter className="w-4 h-4" strokeWidth={2} />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setTool('eraser')}
-              aria-pressed={tool === 'eraser'}
-              title="Stroke eraser (4)"
-              className={`h-8 px-2.5 flex items-center gap-1 text-xs border transition-colors cursor-pointer ${
-                tool === 'eraser'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
-              }`}
-            >
-              <Eraser className="w-4 h-4" strokeWidth={2} />
-            </button>
+              <button
+                type="button"
+                onClick={() => setTool('eraser')}
+                aria-pressed={tool === 'eraser'}
+                aria-label="Stroke eraser"
+                title="Stroke eraser (4)"
+                className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
+                  tool === 'eraser'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
+                }`}
+              >
+                <Eraser className="w-4 h-4" strokeWidth={2} />
+              </button>
+            </div>
 
             {/* Swatches for active ink tool */}
             {(tool === 'pen' || tool === 'highlighter') && (
-              <div className="flex items-center gap-1.5 pl-1.5">
+              <div className="flex items-center gap-1 pl-1">
                 {(tool === 'pen' ? PEN_COLORS : HIGHLIGHTER_COLORS).map((c) => {
                   const selected = (tool === 'pen' ? penColor : highlighterColor) === c;
                   return (
@@ -1362,7 +1831,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         tool === 'pen' ? setPenColor(c) : setHighlighterColor(c)
                       }
                       aria-label={`Select color ${c}`}
-                      className={`w-5 h-5 border cursor-pointer transition-transform ${
+                      className={`w-4 h-4 border cursor-pointer transition-transform ${
                         selected
                           ? 'border-2 border-[var(--accent)] scale-110'
                           : 'border-[var(--border-strong)]/70 hover:border-[var(--border-strong)]'
@@ -1375,8 +1844,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             )}
 
             {currentPageStrokeCount > 0 && (
-              <>
-                <div className="h-5 w-px bg-[var(--border-subtle)] mx-1" aria-hidden="true" />
+              <div className="flex items-center gap-0.5">
+                <div className="h-4 w-px bg-[var(--border-subtle)] mx-0.5" aria-hidden="true" />
                 <button
                   type="button"
                   onClick={handleUndoPageStroke}
@@ -1395,22 +1864,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 >
                   <Trash2 className="w-4 h-4" strokeWidth={2} />
                 </button>
-              </>
+              </div>
             )}
 
             {!isRightOpen && (
-              <>
-                <div className="h-5 w-px bg-[var(--border-subtle)] mx-1" aria-hidden="true" />
-                <button
-                  type="button"
-                  onClick={() => setIsRightOpen(true)}
-                  title="Show Answer Key pane (H)"
-                  className="h-8 px-2.5 border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4" strokeWidth={2} />
-                  <span>Answer Key</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => setIsRightOpen(true)}
+                title="Show Answer Key pane (H)"
+                className="h-8 px-2 border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" strokeWidth={2} />
+                <span>Key</span>
+              </button>
             )}
           </div>
         </div>
@@ -1419,11 +1885,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         <div
           ref={scrollPaneRef}
           onScroll={handlePdfScroll}
-          onTouchStart={handleTouchStartPdf}
-          onTouchMove={handleTouchMovePdf}
-          onTouchEnd={handleTouchEndPdf}
           onWheel={handleWheelPdf}
-          className="flex-1 min-h-0 overflow-auto p-4 sm:p-6 relative"
+          style={{
+            touchAction: allowHorizontalScroll ? 'pan-x pan-y pinch-zoom' : 'pan-y pinch-zoom',
+          }}
+          className={`flex-1 min-h-0 p-4 sm:p-6 relative overscroll-x-none ${
+            allowHorizontalScroll ? 'overflow-auto' : 'overflow-y-auto overflow-x-hidden'
+          }`}
         >
           {isLoading ? (
             <div className="h-full flex items-center justify-center text-sm font-mono-tabular text-[var(--text-secondary)]">
@@ -1436,11 +1904,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </div>
           ) : (
             pdfDoc && (
-              <div className="w-fit min-w-full flex flex-col items-center">
+              <div
+                className={`${
+                  allowHorizontalScroll ? 'w-fit min-w-full' : 'w-full'
+                } flex flex-col items-center`}
+              >
                 {pageSizes.map((size, idx) => {
                   const pNum = idx + 1;
-                  const renderedW = size.width * zoom;
-                  const renderedH = size.height * zoom;
+                  const rawW = Math.floor(size.width * zoom);
+                  const renderedW =
+                    autoFitWidth && paneInnerWidth > 0 ? Math.min(paneInnerWidth, rawW) : rawW;
+                  const pageScale = renderedW / size.width;
+                  const renderedH = Math.floor(size.height * pageScale);
                   const shouldRender = renderedPages.has(pNum);
 
                   return (
@@ -1457,19 +1932,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                         pageNumber={pNum}
                         width={renderedW}
                         height={renderedH}
-                        scale={zoom}
+                        scale={pageScale}
                         shouldRender={shouldRender}
                         questionsOnPage={questionsByPage.get(pNum) ?? []}
+                        explanationsOnPage={explanationsByPage.get(pNum) ?? []}
                         activeQuestionKey={activeQuestionKey}
+                        bookmarkedKeys={bookmarkedSet}
                         flashHighlight={flashHighlight}
                         strokes={annotationsByPage[pNum] ?? []}
                         tool={tool}
                         penColor={penColor}
                         highlighterColor={highlighterColor}
                         pencilInstantInk={settings.pencilInstantInk}
+                        stylusDetected={stylusDetected}
                         suppressRasterWatermarks={Boolean(docRecord.watermarksRemoved)}
+                        cropHeaderFooter={settings.cropHeaderFooter}
+                        cropTopFrac={cropTopFrac}
+                        cropBottomFrac={cropBottomFrac}
+                        isFirstPage={pNum === 1}
+                        isLastPage={pNum === pageSizes.length}
+                        allowHorizontalScroll={allowHorizontalScroll}
                         selectionRole={selectionRole}
                         onSelectQuestion={handleSelectQuestionOnPage}
+                        onStylusDetected={markStylusDetected}
                         onUpdateStrokes={handleUpdateStrokes}
                         onPageDimensions={handlePageDimensions}
                         onRegionSelected={handleRegionSelected}
@@ -1520,6 +2005,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             activeQNo={activeQNo}
             spoilerMask={settings.spoilerMask}
             revealedKeys={revealedKeys}
+            bookmarkedKeys={bookmarkedSet}
+            showBookmarksOnly={showBookmarksOnly}
+            bookmarkScope={bookmarkScope}
             pinnedPagesForSection={manualPins[activeSectionId] || []}
             calibration={calibration}
             selectionRole={selectionRole}
@@ -1530,7 +2018,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               onUpdateSettings({ spoilerMask: !settings.spoilerMask })
             }
             onToggleRevealSingle={handleToggleRevealSingle}
+            onToggleBookmark={handleToggleBookmark}
+            onToggleBookmarksOnly={() => setShowBookmarksOnly((v) => !v)}
+            onChangeBookmarkScope={setBookmarkScope}
             onClickAnswerRow={handleClickAnswerRow}
+            onClickExplanation={handleClickExplanationRow}
+            activeTargetKind={
+              activeExplanationKey ? 'explanation' : activeQuestionKey ? 'question' : null
+            }
             onPinAnswerPage={handlePinAnswerPage}
             onUnpinAnswerPage={handleUnpinAnswerPage}
             onStartSelectRole={setSelectionRole}

@@ -41,6 +41,16 @@ export default function App() {
     } else {
       root.classList.add('dark');
     }
+    const themeColorMap = {
+      light: '#e5e0d4',
+      dark: '#21242b',
+      amoled: '#0d0f12',
+      warm: '#251e18',
+    } as const;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', themeColorMap[settings.theme]);
+    }
     saveSettings(settings);
   }, [settings]);
 

@@ -29,10 +29,13 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
 
   return (
     <header
-      className="h-11 w-full shrink-0 flex items-stretch border-b border-[var(--border-subtle)] bg-[var(--tab-inactive-bg)] select-none z-40"
-      role="tablist"
-      aria-label="Open documents and navigation"
+      className="safe-area-top-bar w-full shrink-0 border-b border-[var(--border-subtle)] bg-[var(--tab-inactive-bg)] select-none z-40"
     >
+      <div
+        className="h-11 w-full flex items-stretch"
+        role="tablist"
+        aria-label="Open documents and navigation"
+      >
       {/* Far Left: Pinned Library (⌂) Tab */}
       <button
         type="button"
@@ -127,6 +130,7 @@ export const TopTabBar: React.FC<TopTabBarProps> = ({
           />
         )}
       </button>
+      </div>
     </header>
   );
 };

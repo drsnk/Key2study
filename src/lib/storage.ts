@@ -18,10 +18,14 @@ const STORE_ANNOTATIONS = 'annotations';
 const SETTINGS_KEY = 'keysplit_settings';
 const THEME_KEY = 'keysplit_theme';
 const ONBOARDING_KEY = 'keysplit_onboarding_seen';
+const CROP_DEFAULT_MIGRATION_KEY = 'keysplit_crop_default_v1';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
   applyThemeToDocument: false,
+  cropHeaderFooter: true,
+  cropTopPct: 7,
+  cropBottomPct: 7,
   spoilerMask: false,
   autoFollowSection: true,
   pencilInstantInk: true,
@@ -167,6 +171,7 @@ export async function saveImportedPdf(
         zoom: 1,
         parsedMap,
         manualAnswerPages: {},
+        bookmarkedQuestions: [],
         watermarksRemoved,
       };
 
@@ -317,6 +322,7 @@ export async function exportBackupJson(settings: AppSettings): Promise<BackupPay
       zoom: d.zoom,
       parsedMap: d.parsedMap,
       manualAnswerPages: d.manualAnswerPages || {},
+      bookmarkedQuestions: d.bookmarkedQuestions || [],
       calibration: d.calibration,
     })),
     annotations: anns.map((a) => ({
@@ -362,6 +368,7 @@ export async function importBackupJson(
         sectionCount: item.parsedMap?.sections.length ?? existing.sectionCount,
         answerCount: item.parsedMap?.totalAnswers ?? existing.answerCount,
         manualAnswerPages: item.manualAnswerPages ?? existing.manualAnswerPages,
+        bookmarkedQuestions: item.bookmarkedQuestions ?? existing.bookmarkedQuestions ?? [],
         calibration: item.calibration ?? existing.calibration,
       };
       docStore.put(merged);
@@ -400,9 +407,18 @@ export async function importBackupJson(
 export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      localStorage.setItem(CROP_DEFAULT_MIGRATION_KEY, '1');
+      return DEFAULT_SETTINGS;
+    }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed };
+    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...parsed };
+    if (localStorage.getItem(CROP_DEFAULT_MIGRATION_KEY) !== '1') {
+      merged.cropHeaderFooter = true;
+      localStorage.setItem(CROP_DEFAULT_MIGRATION_KEY, '1');
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
+    }
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }

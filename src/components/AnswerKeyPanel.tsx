@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bookmark,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -26,6 +27,9 @@ interface AnswerKeyPanelProps {
   activeQNo: string | null;
   spoilerMask: boolean;
   revealedKeys: Set<string>;
+  bookmarkedKeys: Set<string>;
+  showBookmarksOnly: boolean;
+  bookmarkScope: 'all' | 'section';
   pinnedPagesForSection: number[];
   calibration: SectionCalibrationProfile;
   selectionRole: SelectionRole | null;
@@ -34,7 +38,12 @@ interface AnswerKeyPanelProps {
   onToggleAutoFollow: () => void;
   onToggleSpoilerMask: () => void;
   onToggleRevealSingle: (keyId: string) => void;
-  onClickAnswerRow: (entry: AnswerKeyEntry) => void;
+  onToggleBookmark: (sectionId: string, numericNo: number) => void;
+  onToggleBookmarksOnly: () => void;
+  onChangeBookmarkScope: (scope: 'all' | 'section') => void;
+  onClickAnswerRow: (entry: AnswerKeyEntry, sectionId?: string) => void;
+  onClickExplanation?: (entry: AnswerKeyEntry, sectionId?: string) => void;
+  activeTargetKind?: 'question' | 'explanation' | null;
   onPinAnswerPage: (sectionId: string, pageNumber: number) => Promise<void>;
   onUnpinAnswerPage: (sectionId: string, pageNumber: number) => void;
   onStartSelectRole: (role: SelectionRole | null) => void;
@@ -65,6 +74,9 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
   activeQNo,
   spoilerMask,
   revealedKeys,
+  bookmarkedKeys,
+  showBookmarksOnly,
+  bookmarkScope,
   pinnedPagesForSection,
   calibration,
   selectionRole,
@@ -73,7 +85,12 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
   onToggleAutoFollow,
   onToggleSpoilerMask,
   onToggleRevealSingle,
+  onToggleBookmark,
+  onToggleBookmarksOnly,
+  onChangeBookmarkScope,
   onClickAnswerRow,
+  onClickExplanation,
+  activeTargetKind = null,
   onPinAnswerPage,
   onUnpinAnswerPage,
   onStartSelectRole,
@@ -143,82 +160,162 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
     }
   };
 
+  const formatSectionDisplayTitle = (sec: ParsedSection, idx: number) => {
+    const trimmedTitle = sec.title.trim();
+    const strippedTitle = trimmedTitle
+      .replace(/^\d{1,3}\s*(?:[.):\-–—]\s*|\s+)/, '')
+      .replace(/^\d{1,3}\.(?=[A-Za-z])/, '')
+      .trim();
+    const displayTitle =
+      strippedTitle.length >= 3 && /[A-Za-z]{3}/.test(strippedTitle)
+        ? strippedTitle
+        : trimmedTitle;
+    return `${idx + 1}. ${displayTitle}`;
+  };
+
   const questionMap = new Map(
     (activeSection?.questions ?? []).map((q) => [q.numericNo, q])
   );
+  const explanationMap = new Map(
+    (activeSection?.explanations ?? []).map((exp) => [exp.numericNo, exp])
+  );
+
+  // Build bookmarked groups across sections for the Bookmarks view
+  const bookmarkedSections = sections
+    .map((sec, idx) => {
+      const qMap = new Map(sec.questions.map((q) => [q.numericNo, q]));
+      const eMap = new Map((sec.explanations ?? []).map((exp) => [exp.numericNo, exp]));
+      const items = sec.answers
+        .filter((entry) => bookmarkedKeys.has(`${sec.id}:${entry.numericNo}`))
+        .map((entry) => ({
+          entry,
+          linkedQuestionPage: qMap.get(entry.numericNo)?.page ?? entry.linkedPage,
+          linkedExpPage: eMap.get(entry.numericNo)?.page ?? entry.linkedExplanationPage,
+        }));
+      return {
+        section: sec,
+        sectionIndex: idx,
+        items,
+      };
+    })
+    .filter((group) => group.items.length > 0);
+
+  const totalBookmarksInDoc = bookmarkedSections.reduce((sum, g) => sum + g.items.length, 0);
+  const activeSectionBookmarksCount =
+    bookmarkedSections.find((g) => g.section.id === activeSection?.id)?.items.length ?? 0;
+
+  const visibleBookmarkGroups =
+    bookmarkScope === 'section' && activeSection
+      ? bookmarkedSections.filter((g) => g.section.id === activeSection.id)
+      : bookmarkedSections;
 
   return (
     <aside
       className="h-full flex flex-col bg-[var(--bg-canvas)] border-l border-[var(--border-subtle)] select-none min-w-0"
       aria-label="Synchronized Answer Key"
     >
-      {/* Top Toolbar (44px) */}
+      {/* Streamlined Top Toolbar (44px, fits cleanly at any pane width) */}
       <div
-        className="h-11 shrink-0 px-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-1"
+        className="h-11 shrink-0 px-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-1.5"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="font-display text-xs font-bold text-[var(--text-primary)] whitespace-nowrap">
-            Answer Key
-          </span>
-          {activeSection && (
-            <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
-              · {activeSection.answers.length}
-            </span>
-          )}
+        {/* Mode Switch: Key | Bookmarks */}
+        <div className="flex items-center border border-[var(--border-subtle)] bg-[var(--bg-canvas)] shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (showBookmarksOnly) onToggleBookmarksOnly();
+            }}
+            aria-pressed={!showBookmarksOnly}
+            title="Show Answer Key"
+            className={`h-8 px-2.5 text-xs font-display font-semibold border-r border-[var(--border-subtle)] transition-colors cursor-pointer ${
+              !showBookmarksOnly
+                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            Key
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!showBookmarksOnly) onToggleBookmarksOnly();
+            }}
+            aria-pressed={showBookmarksOnly}
+            title={`Bookmarked questions (${totalBookmarksInDoc})`}
+            aria-label={`Bookmarked questions (${totalBookmarksInDoc})`}
+            className={`h-8 px-2 text-xs font-mono-tabular font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
+              showBookmarksOnly
+                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                : totalBookmarksInDoc > 0
+                ? 'text-[var(--accent)] hover:bg-[var(--bg-surface-hover)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Bookmark
+              className={`w-3.5 h-3.5 ${
+                showBookmarksOnly || totalBookmarksInDoc > 0 ? 'fill-current' : ''
+              }`}
+              strokeWidth={2}
+            />
+            {totalBookmarksInDoc > 0 && <span className="text-[11px]">{totalBookmarksInDoc}</span>}
+          </button>
         </div>
 
+        {/* Compact Icon-Only Utility Strip */}
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             onClick={onToggleAutoFollow}
             title={
               autoFollowSection
-                ? 'Auto-switching sections as you scroll PDF (click to lock)'
-                : 'Section locked (click to auto-follow PDF scroll)'
+                ? 'Auto-follow section ON (click to lock)'
+                : 'Auto-follow section OFF (click to sync)'
             }
+            aria-label={autoFollowSection ? 'Disable auto-follow section' : 'Enable auto-follow section'}
             aria-pressed={autoFollowSection}
-            className={`h-9 px-2 text-xs font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
+            className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
               autoFollowSection
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                 : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
             }`}
           >
-            <Link2 className="w-4 h-4" strokeWidth={2} />
-            <span className="hidden xl:inline">{autoFollowSection ? 'Sync' : 'Locked'}</span>
+            <Link2 className="w-3.5 h-3.5" strokeWidth={2} />
           </button>
 
           <button
             type="button"
             onClick={onToggleSpoilerMask}
             title={spoilerMask ? 'Reveal answers (Space)' : 'Mask answers (Space)'}
+            aria-label={spoilerMask ? 'Reveal answers' : 'Mask answers'}
             aria-pressed={spoilerMask}
-            className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+            className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
               spoilerMask
                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                 : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
             }`}
           >
             {spoilerMask ? (
-              <EyeOff className="w-4 h-4" strokeWidth={2} />
+              <EyeOff className="w-3.5 h-3.5" strokeWidth={2} />
             ) : (
-              <Eye className="w-4 h-4" strokeWidth={2} />
+              <Eye className="w-3.5 h-3.5" strokeWidth={2} />
             )}
           </button>
 
           <button
             type="button"
             onClick={() => setShowPinDrawer((v) => !v)}
-            title="Pin a PDF page as manual Answer Key"
+            title="Pin Answer Key page & calibrate sections"
+            aria-label="Pin Answer Key page"
             aria-expanded={showPinDrawer}
-            className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+            className={`w-8 h-8 flex items-center justify-center border transition-colors cursor-pointer ${
               showPinDrawer || pinnedPagesForSection.length > 0
                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                 : 'border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)]'
             }`}
           >
-            <Pin className="w-4 h-4" strokeWidth={2} />
+            <Pin className="w-3.5 h-3.5" strokeWidth={2} />
           </button>
 
           <button
@@ -226,39 +323,69 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
             onClick={onCollapsePane}
             title="Hide Answer Key pane (H)"
             aria-label="Hide Answer Key pane"
-            className="w-9 h-9 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
+            className="w-8 h-8 flex items-center justify-center border border-transparent text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-subtle)] cursor-pointer"
           >
             <ChevronRight className="w-4 h-4" strokeWidth={2} />
           </button>
         </div>
       </div>
 
-      {/* Section Dropdown Selector */}
-      <div className="p-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] shrink-0">
-        <label htmlFor="section-selector" className="sr-only">
-          Select Question Bank Section
-        </label>
-        <select
-          id="section-selector"
-          value={activeSection?.id ?? ''}
-          onChange={(e) => onSelectSection(e.target.value, true)}
-          className="w-full h-11 px-3 text-xs font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)] cursor-pointer truncate"
-        >
-          {sections.map((sec, idx) => (
-            <option key={sec.id} value={sec.id}>
-              {idx + 1}. {sec.title} (pp. {sec.startPage}–{sec.endPage})
-            </option>
-          ))}
-        </select>
+      {/* Section Selector / Bookmark Scope Bar */}
+      <div className="p-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] shrink-0 space-y-1.5">
+        {showBookmarksOnly && (
+          <div className="grid grid-cols-2 border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <button
+              type="button"
+              onClick={() => onChangeBookmarkScope('all')}
+              className={`h-8 px-2 text-[11px] font-mono-tabular font-semibold border-r border-[var(--border-subtle)] transition-colors cursor-pointer ${
+                bookmarkScope === 'all'
+                  ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              All ({totalBookmarksInDoc})
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeBookmarkScope('section')}
+              className={`h-8 px-2 text-[11px] font-mono-tabular font-semibold transition-colors cursor-pointer ${
+                bookmarkScope === 'section'
+                  ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              Chapter ({activeSectionBookmarksCount})
+            </button>
+          </div>
+        )}
 
-        {activeSection && (
-          <div className="flex items-center justify-between gap-2 mt-2 text-[11px] font-mono-tabular text-[var(--text-muted)]">
-            <span>
-              pp. {activeSection.startPage}–{activeSection.endPage} ·{' '}
-              {activeSection.questions.length} Qs
+        {(!showBookmarksOnly || bookmarkScope === 'section') && (
+          <>
+            <label htmlFor="section-selector" className="sr-only">
+              Select Question Bank Section
+            </label>
+            <select
+              id="section-selector"
+              value={activeSection?.id ?? ''}
+              onChange={(e) => onSelectSection(e.target.value, true)}
+              className="w-full h-9 px-2.5 text-xs font-medium bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] focus:border-[var(--accent)] cursor-pointer truncate"
+            >
+              {sections.map((sec, idx) => (
+                <option key={sec.id} value={sec.id}>
+                  {formatSectionDisplayTitle(sec, idx)} (pp. {sec.startPage}–{sec.endPage})
+                </option>
+              ))}
+            </select>
+          </>
+        )}
+
+        {!showBookmarksOnly && activeSection && (
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular text-[var(--text-muted)]">
+            <span className="truncate">
+              pp.{activeSection.startPage}–{activeSection.endPage} · {activeSection.answers.length} Ans
             </span>
             {activeSection.answerKeyPage && (
-              <span>Key p. {activeSection.answerKeyPage}</span>
+              <span className="shrink-0">Key p.{activeSection.answerKeyPage}</span>
             )}
           </div>
         )}
@@ -475,9 +602,167 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
         </div>
       )}
 
-      {/* Two-Column Table: Q. No. | Ans */}
+      {/* Two-Column Table: Q. No. | Ans (or Bookmarked Questions Review) */}
       <div className="flex-1 overflow-y-auto">
-        {!activeSection || activeSection.answers.length === 0 ? (
+        {showBookmarksOnly ? (
+          visibleBookmarkGroups.length === 0 ? (
+            <div className="p-5 text-xs text-[var(--text-secondary)] space-y-2.5">
+              <p className="font-display font-semibold text-[var(--text-primary)]">
+                {bookmarkScope === 'section' && totalBookmarksInDoc > 0
+                  ? 'No Bookmarks in This Chapter'
+                  : 'No Bookmarked Questions'}
+              </p>
+              <p className="leading-relaxed">
+                Tap the bookmark icon on any question row or press <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">B</span> to save questions for quick review.
+              </p>
+              {bookmarkScope === 'section' && totalBookmarksInDoc > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onChangeBookmarkScope('all')}
+                  className="h-9 px-3 border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)] text-xs font-medium cursor-pointer"
+                >
+                  Show All Bookmarks ({totalBookmarksInDoc})
+                </button>
+              )}
+            </div>
+          ) : (
+            <table className="w-full border-collapse table-fixed">
+              <thead className="sticky top-0 z-10 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)]">
+                <tr>
+                  <th
+                    scope="col"
+                    className="w-1/2 py-2.5 px-2.5 text-left text-xs font-mono-tabular font-semibold text-[var(--text-secondary)] border-r border-[var(--border-subtle)]"
+                  >
+                    Q. No.
+                  </th>
+                  <th
+                    scope="col"
+                    className="w-1/2 py-2.5 px-3 text-left text-xs font-mono-tabular font-semibold text-[var(--text-secondary)]"
+                  >
+                    Ans
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleBookmarkGroups.map((group) => (
+                  <React.Fragment key={group.section.id}>
+                    {bookmarkScope === 'all' && (
+                      <tr className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)]">
+                        <td
+                          colSpan={2}
+                          className="py-1.5 px-2.5 text-[11px] font-display font-semibold text-[var(--text-secondary)] truncate"
+                        >
+                          {formatSectionDisplayTitle(group.section, group.sectionIndex)}
+                        </td>
+                      </tr>
+                    )}
+                    {group.items.map(({ entry, linkedQuestionPage, linkedExpPage }) => {
+                      const canonicalQNo = String(entry.numericNo);
+                      const rowKey = `${group.section.id}:${canonicalQNo}`;
+                      const isActive =
+                        group.section.id === activeSection?.id &&
+                        activeQNo !== null &&
+                        String(parseInt(activeQNo, 10) || activeQNo) === canonicalQNo;
+                      const isRevealed = !spoilerMask || revealedKeys.has(rowKey);
+                      const isExpActive = isActive && activeTargetKind === 'explanation';
+
+                      return (
+                        <tr
+                          key={rowKey}
+                          ref={(el) => {
+                            if (el) rowRefs.current.set(rowKey, el);
+                            else rowRefs.current.delete(rowKey);
+                          }}
+                          onClick={() => onClickAnswerRow(entry, group.section.id)}
+                          className={`border-b border-[var(--border-subtle)] transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <td className="py-2.5 px-2 text-sm font-mono-tabular font-medium border-r border-[var(--border-subtle)]">
+                            <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center gap-1 min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onToggleBookmark(group.section.id, entry.numericNo);
+                                  }}
+                                  aria-label={`Remove bookmark for Question ${canonicalQNo}`}
+                                  title="Remove bookmark"
+                                  className="w-6 h-6 -ml-0.5 flex items-center justify-center text-[var(--accent)] hover:opacity-75 cursor-pointer shrink-0"
+                                >
+                                  <Bookmark className="w-3.5 h-3.5 fill-current" strokeWidth={2} />
+                                </button>
+                                <span>{canonicalQNo}</span>
+                              </div>
+                              {linkedQuestionPage !== undefined && (
+                                <span
+                                  className={`text-[11px] shrink-0 ${
+                                    isActive
+                                      ? 'text-[var(--accent)] font-medium'
+                                      : 'text-[var(--text-secondary)]'
+                                  }`}
+                                >
+                                  p.{linkedQuestionPage}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-sm font-mono-tabular font-bold"
+                            onClick={(e) => {
+                              if (spoilerMask) {
+                                e.stopPropagation();
+                                onToggleRevealSingle(rowKey);
+                              }
+                            }}
+                            title={
+                              spoilerMask
+                                ? isRevealed
+                                  ? 'Tap to hide answer'
+                                  : 'Tap to reveal answer'
+                                : `Jump to Question ${canonicalQNo}`
+                            }
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`inline-block min-w-[2ch] ${
+                                  isRevealed ? 'spoiler-revealed' : 'spoiler-masked'
+                                }`}
+                              >
+                                {entry.answer}
+                              </span>
+                              {linkedExpPage !== undefined && onClickExplanation && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onClickExplanation(entry, group.section.id);
+                                  }}
+                                  title={`Jump to Explanation for Q.${canonicalQNo} (p.${linkedExpPage}) [E]`}
+                                  aria-label={`Jump to Explanation for Question ${canonicalQNo}`}
+                                  className={`h-6 px-1.5 text-[10px] font-mono-tabular font-semibold border transition-colors cursor-pointer shrink-0 ${
+                                    isExpActive
+                                      ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
+                                  }`}
+                                >
+                                  Exp
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
+          )
+        ) : !activeSection || activeSection.answers.length === 0 ? (
           <div className="p-5 text-xs text-[var(--text-secondary)] space-y-3">
             <p className="font-display font-semibold text-[var(--text-primary)]">
               No Answer Key Table Detected
@@ -500,7 +785,7 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
               <tr>
                 <th
                   scope="col"
-                  className="w-1/2 py-2.5 px-3 text-left text-xs font-mono-tabular font-semibold text-[var(--text-secondary)] border-r border-[var(--border-subtle)]"
+                  className="w-1/2 py-2.5 px-2.5 text-left text-xs font-mono-tabular font-semibold text-[var(--text-secondary)] border-r border-[var(--border-subtle)]"
                 >
                   Q. No.
                 </th>
@@ -518,9 +803,13 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
                 const rowKey = `${activeSection.id}:${canonicalQNo}`;
                 const isActive =
                   activeQNo !== null && String(parseInt(activeQNo, 10) || activeQNo) === canonicalQNo;
+                const isBookmarked = bookmarkedKeys.has(rowKey);
                 const isRevealed = !spoilerMask || revealedKeys.has(rowKey);
                 const linkedQuestionPage =
                   questionMap.get(entry.numericNo)?.page ?? entry.linkedPage;
+                const linkedExpPage =
+                  explanationMap.get(entry.numericNo)?.page ?? entry.linkedExplanationPage;
+                const isExpActive = isActive && activeTargetKind === 'explanation';
 
                 return (
                   <tr
@@ -529,19 +818,45 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
                       if (el) rowRefs.current.set(rowKey, el);
                       else rowRefs.current.delete(rowKey);
                     }}
-                    onClick={() => onClickAnswerRow(entry)}
-                    className={`border-b border-[var(--border-subtle)] transition-colors cursor-pointer ${
+                    onClick={() => onClickAnswerRow(entry, activeSection.id)}
+                    className={`border-b border-[var(--border-subtle)] transition-colors cursor-pointer group ${
                       isActive
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'hover:bg-[var(--bg-surface-hover)] text-[var(--text-primary)]'
                     }`}
                   >
-                    <td className="py-3 px-3 text-sm font-mono-tabular font-medium border-r border-[var(--border-subtle)]">
+                    <td className="py-2.5 px-2 text-sm font-mono-tabular font-medium border-r border-[var(--border-subtle)]">
                       <div className="flex items-center justify-between gap-1">
-                        <span>{canonicalQNo}</span>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleBookmark(activeSection.id, entry.numericNo);
+                            }}
+                            aria-label={
+                              isBookmarked
+                                ? `Remove bookmark for Question ${canonicalQNo}`
+                                : `Bookmark Question ${canonicalQNo}`
+                            }
+                            aria-pressed={isBookmarked}
+                            title={isBookmarked ? 'Remove bookmark (B)' : 'Bookmark question (B)'}
+                            className={`w-6 h-6 -ml-0.5 flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                              isBookmarked
+                                ? 'text-[var(--accent)]'
+                                : 'text-[var(--text-muted)] opacity-55 group-hover:opacity-100 hover:text-[var(--accent)]'
+                            }`}
+                          >
+                            <Bookmark
+                              className={`w-3.5 h-3.5 ${isBookmarked ? 'fill-current' : ''}`}
+                              strokeWidth={2}
+                            />
+                          </button>
+                          <span>{canonicalQNo}</span>
+                        </div>
                         {linkedQuestionPage !== undefined && (
                           <span
-                            className={`text-[11px] ${
+                            className={`text-[11px] shrink-0 ${
                               isActive
                                 ? 'text-[var(--accent)] font-medium'
                                 : 'text-[var(--text-secondary)]'
@@ -553,7 +868,7 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
                       </div>
                     </td>
                     <td
-                      className="py-3 px-3 text-sm font-mono-tabular font-bold"
+                      className="py-2.5 px-3 text-sm font-mono-tabular font-bold"
                       onClick={(e) => {
                         if (spoilerMask) {
                           e.stopPropagation();
@@ -568,13 +883,33 @@ export const AnswerKeyPanel: React.FC<AnswerKeyPanelProps> = ({
                           : `Jump to Question ${canonicalQNo}`
                       }
                     >
-                      <span
-                        className={`inline-block min-w-[2ch] ${
-                          isRevealed ? 'spoiler-revealed' : 'spoiler-masked'
-                        }`}
-                      >
-                        {entry.answer}
-                      </span>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span
+                          className={`inline-block min-w-[2ch] ${
+                            isRevealed ? 'spoiler-revealed' : 'spoiler-masked'
+                          }`}
+                        >
+                          {entry.answer}
+                        </span>
+                        {linkedExpPage !== undefined && onClickExplanation && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onClickExplanation(entry, activeSection.id);
+                            }}
+                            title={`Jump to Explanation for Q.${canonicalQNo} (p.${linkedExpPage}) [E]`}
+                            aria-label={`Jump to Explanation for Question ${canonicalQNo}`}
+                            className={`h-6 px-1.5 text-[10px] font-mono-tabular font-semibold border transition-colors cursor-pointer shrink-0 ${
+                              isExpActive
+                                ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
+                            }`}
+                          >
+                            Exp
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

@@ -137,6 +137,7 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overflow-x: hidden;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -231,6 +232,23 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* iPadOS / iOS Web App status bar & safe-area clearance */
+.safe-area-top-bar {
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+[data-standalone="true"] .safe-area-top-bar {
+  padding-top: max(env(safe-area-inset-top, 0px), 24px);
+}
+
+@media (display-mode: standalone) {
+  .safe-area-top-bar {
+    padding-top: max(env(safe-area-inset-top, 0px), 24px);
+  }
 }
 
 /* Question highlight flash animation */

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Eraser, FileUp, Plus, Search, Trash2, X } from 'lucide-react';
+import { Bookmark, Eraser, FileUp, Plus, Search, Trash2, X } from 'lucide-react';
 import { DocumentRecord, ImportProgress } from '../types';
 import { formatBytes, formatTimestamp } from '../lib/storage';
 
@@ -143,80 +143,72 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      <div className="max-w-6xl mx-auto px-5 py-6 pb-28">
-        {/* Compact Library Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 mb-6 border-b border-[var(--border-subtle)]">
-          <div className="flex items-baseline gap-3">
-            <h1 className="font-display text-xl font-bold tracking-tight text-[var(--text-primary)]">
-              Library
-            </h1>
-            {documents.length > 0 && (
-              <span className="text-xs font-mono-tabular text-[var(--text-muted)]">
+      <div className="max-w-6xl mx-auto px-5 py-4 pb-24">
+        {/* Streamlined Utility Bar (shown when documents exist; no redundant Library heading) */}
+        {documents.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3 mb-4 border-b border-[var(--border-subtle)]">
+            <div className="relative flex-1 min-w-[180px] max-w-sm">
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search PDFs..."
+                aria-label="Filter documents"
+                className="w-full h-9 pl-8 pr-8 text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear filter"
+                  className="absolute right-1 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] whitespace-nowrap">
                 {documents.length} · {formatBytes(totalBytes)}
               </span>
-            )}
-          </div>
 
-          <div className="flex items-center gap-2 flex-1 sm:flex-initial justify-end">
-            {documents.length > 0 && (
-              <div className="relative flex-1 sm:flex-initial sm:w-56">
-                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search..."
-                  aria-label="Filter documents"
-                  className="w-full h-10 pl-8 pr-8 text-xs bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery('')}
-                    aria-label="Clear filter"
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            )}
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={removeWatermarksOnImport}
-              onClick={onToggleRemoveWatermarks}
-              title="Automatically strip watermarks when importing PDFs"
-              className={`h-10 px-3 border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                removeWatermarksOnImport
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              <Eraser className="w-3.5 h-3.5" />
-              <span>De-watermark</span>
-            </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={removeWatermarksOnImport}
+                onClick={onToggleRemoveWatermarks}
+                title="Automatically strip watermarks when importing PDFs"
+                className={`h-9 px-2.5 border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  removeWatermarksOnImport
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>De-watermark</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Empty State */}
         {documents.length === 0 ? (
-          <div className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 sm:p-10 max-w-xl">
-            <h2 className="font-display text-lg font-semibold text-[var(--text-primary)]">
+          <div className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 sm:p-8 max-w-lg mt-2">
+            <h1 className="font-display text-base font-semibold text-[var(--text-primary)]">
               No PDFs imported
-            </h2>
-            <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
-              Drop Question Bank PDFs anywhere or import from Files. Everything stays offline on your
-              device.
+            </h1>
+            <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
+              Drop Question Bank PDFs anywhere or import from Files. Stored offline on your device.
             </p>
 
-            <div className="flex flex-wrap items-center gap-2.5 mt-5">
+            <div className="flex flex-wrap items-center gap-2 mt-4">
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={Boolean(importProgress?.active)}
-                className="h-11 px-4 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] text-xs font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                className="h-10 px-4 bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] text-xs font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
               >
                 <FileUp className="w-4 h-4" />
                 <span>Import PDFs</span>
@@ -225,19 +217,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 type="button"
                 onClick={onLoadSamplePdf}
                 disabled={Boolean(importProgress?.active)}
-                className="h-11 px-4 border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-primary)] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                className="h-10 px-3.5 border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-primary)] text-xs font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
               >
                 Try Sample PDF
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={removeWatermarksOnImport}
+                onClick={onToggleRemoveWatermarks}
+                title="Automatically strip watermarks when importing PDFs"
+                className={`h-10 px-3 border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                  removeWatermarksOnImport
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>De-watermark</span>
               </button>
             </div>
           </div>
         ) : filteredDocs.length === 0 ? (
-          <div className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-6 text-xs text-[var(--text-secondary)]">
+          <div className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-5 text-xs text-[var(--text-secondary)]">
             No documents match “{searchQuery}”.
           </div>
         ) : (
-          /* Clean 2×3 Grid on iPad Landscape (3 columns), responsive on portrait */
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          /* Clean 3-column grid on iPad Landscape, responsive on portrait */
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {filteredDocs.map((doc) => {
               const isConfirming = confirmDeleteHash === doc.hash;
               const progressPct =
@@ -248,7 +255,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               return (
                 <article
                   key={doc.hash}
-                  className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition-colors flex flex-col justify-between min-h-[156px] relative group"
+                  className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] transition-colors flex flex-col justify-between min-h-[136px] relative group"
                 >
                   <div
                     role="button"
@@ -262,10 +269,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         onOpenDocument(doc.hash);
                       }
                     }}
-                    className="flex-1 p-4 flex flex-col justify-between cursor-pointer text-left"
+                    className="flex-1 p-3.5 flex flex-col justify-between cursor-pointer text-left"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <h2 className="font-display text-[15px] font-semibold text-[var(--text-primary)] leading-snug line-clamp-2">
+                      <h2 className="font-display text-[14px] font-semibold text-[var(--text-primary)] leading-snug line-clamp-2">
                         {doc.title}
                       </h2>
                       <button
@@ -276,19 +283,32 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         }}
                         aria-label={`Remove ${doc.title}`}
                         title="Remove from local storage"
-                        className="w-8 h-8 -mt-1 -mr-1 shrink-0 flex items-center justify-center text-[var(--text-secondary)] opacity-85 group-hover:opacity-100 focus:opacity-100 hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-all cursor-pointer"
+                        className="w-8 h-8 -mt-1 -mr-1 shrink-0 flex items-center justify-center text-[var(--text-secondary)] opacity-80 group-hover:opacity-100 focus:opacity-100 hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] transition-all cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                       </button>
                     </div>
 
-                    <div className="mt-5 pt-3 border-t border-[var(--border-subtle)]/70 space-y-1 font-mono-tabular text-[11px]">
+                    <div className="mt-4 pt-2.5 border-t border-[var(--border-subtle)]/70 space-y-0.5 font-mono-tabular text-[11px]">
                       <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
-                        <span>
-                          {doc.pageCount}p · {doc.sectionCount}{' '}
-                          {doc.sectionCount === 1 ? 'sec' : 'secs'}
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span>
+                            {doc.pageCount}p · {doc.sectionCount}{' '}
+                            {doc.sectionCount === 1 ? 'sec' : 'secs'}
+                          </span>
+                          {(doc.bookmarkedQuestions?.length ?? 0) > 0 && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-[var(--accent)] font-semibold"
+                              title={`${doc.bookmarkedQuestions!.length} bookmarked questions`}
+                            >
+                              · <Bookmark className="w-3 h-3 fill-current" />
+                              {doc.bookmarkedQuestions!.length}
+                            </span>
+                          )}
                         </span>
-                        <span className="text-[var(--text-muted)]">{formatBytes(doc.fileSize)}</span>
+                        <span className="text-[var(--text-muted)] shrink-0">
+                          {formatBytes(doc.fileSize)}
+                        </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 text-[var(--text-muted)]">
                         <span>{formatTimestamp(doc.lastOpenedAt)}</span>

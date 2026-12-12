@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Bookmark } from 'lucide-react';
 import { PdfDocumentProxy, PdfRenderTask } from '../lib/pdfjs';
 import { suppressRasterWatermarksOnCanvas } from '../lib/watermarkRemover';
 import {
   AnnotationStroke,
   AnnotationTool,
+  ExplanationAnchor,
   QuestionAnchor,
   SelectionRole,
   StrokePoint,
@@ -17,16 +19,31 @@ interface PdfPageCanvasProps {
   scale: number;
   shouldRender: boolean;
   questionsOnPage: QuestionAnchor[];
+  explanationsOnPage?: ExplanationAnchor[];
   activeQuestionKey: string | null;
-  flashHighlight: { page: number; qNo: string; nonce: number } | null;
+  bookmarkedKeys?: Set<string>;
+  flashHighlight: {
+    page: number;
+    qNo: string;
+    kind?: 'question' | 'explanation';
+    nonce: number;
+  } | null;
   strokes: AnnotationStroke[];
   tool: AnnotationTool;
   penColor: string;
   highlighterColor: string;
   pencilInstantInk: boolean;
+  stylusDetected?: boolean;
   suppressRasterWatermarks?: boolean;
+  cropHeaderFooter?: boolean;
+  cropTopFrac?: number;
+  cropBottomFrac?: number;
+  isFirstPage?: boolean;
+  isLastPage?: boolean;
+  allowHorizontalScroll?: boolean;
   selectionRole?: SelectionRole | null;
   onSelectQuestion: (anchor: QuestionAnchor) => void;
+  onStylusDetected?: () => void;
   onUpdateStrokes: (pageNumber: number, nextStrokes: AnnotationStroke[]) => void;
   onPageDimensions?: (pageNumber: number, naturalWidth: number, naturalHeight: number) => void;
   onRegionSelected?: (
@@ -120,16 +137,26 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     scale,
     shouldRender,
     questionsOnPage,
+    explanationsOnPage = [],
     activeQuestionKey,
+    bookmarkedKeys,
     flashHighlight,
     strokes,
     tool,
     penColor,
     highlighterColor,
     pencilInstantInk,
+    stylusDetected = false,
     suppressRasterWatermarks = false,
+    cropHeaderFooter = false,
+    cropTopFrac = 0,
+    cropBottomFrac = 0,
+    isFirstPage = false,
+    isLastPage = false,
+    allowHorizontalScroll = false,
     selectionRole = null,
     onSelectQuestion,
+    onStylusDetected,
     onUpdateStrokes,
     onPageDimensions,
     onRegionSelected,
@@ -267,14 +294,67 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
       redrawInk(activeStrokeRef.current);
     }, [strokes, redrawInk]);
 
+    // Whenever a stylus is detected/used or Apple Pencil mode is ON, fingers are strictly reserved
+    // for scrolling, panning, and pinch-to-zoom (never ink, highlight, or erase).
+    const fingerScrollOnly = pencilInstantInk || stylusDetected;
+
+    // On iPadOS Safari, allow fingers to scroll/pan/zoom via touch-action: auto while preventing
+    // native scroll ONLY for stylus touches (touchType === 'stylus') so Apple Pencil draws smoothly.
+    useEffect(() => {
+      const canvas = inkCanvasRef.current;
+      if (!canvas || !shouldRender) return;
+
+      const handleStylusTouch = (e: TouchEvent) => {
+        let isStylus = false;
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          const t = e.changedTouches[i] as Touch & { touchType?: string };
+          if (t.touchType === 'stylus') {
+            isStylus = true;
+            break;
+          }
+        }
+        if (!isStylus) {
+          for (let i = 0; i < e.touches.length; i++) {
+            const t = e.touches[i] as Touch & { touchType?: string };
+            if (t.touchType === 'stylus') {
+              isStylus = true;
+              break;
+            }
+          }
+        }
+
+        if (isStylus) {
+          onStylusDetected?.();
+          if (tool !== 'pan' || pencilInstantInk) {
+            e.preventDefault();
+          }
+        }
+      };
+
+      canvas.addEventListener('touchstart', handleStylusTouch, { passive: false });
+      canvas.addEventListener('touchmove', handleStylusTouch, { passive: false });
+      return () => {
+        canvas.removeEventListener('touchstart', handleStylusTouch);
+        canvas.removeEventListener('touchmove', handleStylusTouch);
+      };
+    }, [shouldRender, tool, pencilInstantInk, onStylusDetected]);
+
     // Pointer Events for Apple Pencil, Touch, and Mouse Annotation
     const getEffectiveTool = (e: React.PointerEvent<HTMLCanvasElement>): AnnotationTool => {
-      if (tool !== 'pan') return tool;
-      // Seamless iPadOS Apple Pencil instant ink while fingers continue scrolling
-      if (pencilInstantInk && e.pointerType === 'pen') {
-        return 'pen';
+      if (e.pointerType === 'pen') {
+        onStylusDetected?.();
+        if (tool !== 'pan') return tool;
+        return pencilInstantInk ? 'pen' : 'pan';
       }
-      return 'pan';
+      if (e.pointerType === 'touch') {
+        // When stylus is connected/used (or Apple Pencil mode is active), fingers ONLY scroll/pan/zoom
+        if (fingerScrollOnly) {
+          return 'pan';
+        }
+        return tool;
+      }
+      // Mouse / trackpad
+      return tool;
     };
 
     const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): StrokePoint => {
@@ -359,18 +439,41 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
     };
 
     const isInkInteractive = tool !== 'pan';
+    const topFrac = cropHeaderFooter ? Math.max(0, Math.min(0.25, cropTopFrac)) : 0;
+    const bottomFrac = cropHeaderFooter ? Math.max(0, Math.min(0.25, cropBottomFrac)) : 0;
+    const visibleFrac = Math.max(0.5, 1 - topFrac - bottomFrac);
+    const croppedHeightPx = Math.max(1, Math.floor(height * visibleFrac));
+    const topCropPx = Math.round(topFrac * height);
+
+    const pageScrollTouchAction = allowHorizontalScroll
+      ? 'pan-x pan-y pinch-zoom'
+      : 'pan-y pinch-zoom';
 
     return (
       <div
         data-page-number={pageNumber}
-        className="relative mx-auto mb-4 bg-[var(--bg-pdf-page)] border border-[var(--border-subtle)] select-none shrink-0"
+        className={`relative mx-auto overflow-hidden bg-[var(--bg-pdf-page)] select-none shrink-0 ${
+          cropHeaderFooter
+            ? `border-x border-[var(--border-subtle)] ${isFirstPage ? 'border-t' : ''} ${
+                isLastPage ? 'border-b mb-4' : 'mb-0'
+              }`
+            : 'mb-4 border border-[var(--border-subtle)]'
+        }`}
         style={{
           width: `${Math.floor(width)}px`,
-          height: `${Math.floor(height)}px`,
+          height: `${croppedHeightPx}px`,
+          touchAction: pageScrollTouchAction,
         }}
       >
         {shouldRender ? (
-          <>
+          <div
+            className="relative"
+            style={{
+              width: `${Math.floor(width)}px`,
+              height: `${Math.floor(height)}px`,
+              marginTop: cropHeaderFooter ? `-${topCropPx}px` : undefined,
+            }}
+          >
             {/* Rendered PDF Page Canvas */}
             <canvas
               ref={pdfCanvasRef}
@@ -384,13 +487,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
               onPointerMove={handlePointerMove}
               onPointerUp={finishPointer}
               onPointerCancel={finishPointer}
+              style={{
+                touchAction:
+                  isInkInteractive && !fingerScrollOnly ? 'none' : pageScrollTouchAction,
+              }}
               className={`absolute inset-0 w-full h-full z-10 ${
                 isInkInteractive
                   ? tool === 'eraser'
-                    ? 'cursor-cell touch-none'
-                    : 'cursor-crosshair touch-none'
-                  : pencilInstantInk
-                  ? 'touch-auto'
+                    ? 'cursor-cell'
+                    : 'cursor-crosshair'
+                  : fingerScrollOnly
+                  ? ''
                   : 'pointer-events-none'
               }`}
             />
@@ -398,10 +505,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
             {/* Interactive Question Boundary Hitboxes & Highlight Flashes */}
             {questionsOnPage.map((q) => {
               const qKey = `${pageNumber}:${q.qNo}`;
+              const bookmarkSecId = q.linkedAnswerSectionId ?? q.sectionId;
+              const isBookmarked =
+                Boolean(bookmarkSecId && bookmarkedKeys?.has(`${bookmarkSecId}:${q.numericNo}`));
               const isFlashing =
-                flashHighlight?.page === pageNumber && flashHighlight.qNo === q.qNo;
+                flashHighlight?.page === pageNumber &&
+                flashHighlight.qNo === q.qNo &&
+                (flashHighlight.kind ?? 'question') === 'question';
               const isActive = activeQuestionKey === qKey;
-              const topPx = Math.max(0, q.yNorm * height);
+              const rawTopPx = Math.max(0, q.yNorm * height);
+              const tagTopPx = cropHeaderFooter
+                ? Math.max(topCropPx + 2, Math.min(topCropPx + croppedHeightPx - 30, rawTopPx))
+                : rawTopPx;
               const heightPx = Math.max(36, q.heightNorm * height);
 
               return (
@@ -409,11 +524,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
                   {/* Flashing crisp highlight border around question block */}
                   {isFlashing && (
                     <div
-                      key={`flash-${flashHighlight.nonce}`}
+                      key={`flash-q-${flashHighlight.nonce}`}
                       className="absolute left-2 right-2 z-20 pointer-events-none border-2 border-[var(--highlight-border)] bg-[var(--highlight-flash)] animate-question-flash"
                       style={{
-                        top: `${topPx}px`,
-                        height: `${Math.min(height - topPx - 4, heightPx)}px`,
+                        top: `${rawTopPx}px`,
+                        height: `${Math.max(24, Math.min(height - rawTopPx - 4, heightPx))}px`,
                       }}
                     />
                   )}
@@ -426,18 +541,51 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
                         e.stopPropagation();
                         onSelectQuestion(q);
                       }}
-                      title={`Highlight Q.${q.qNo} in Answer Key`}
-                      style={{ top: `${topPx}px` }}
-                      className={`absolute left-0 z-20 min-w-[34px] min-h-[28px] px-1.5 py-0.5 text-[11px] font-mono-tabular font-semibold border transition-colors cursor-pointer ${
+                      title={
+                        isBookmarked
+                          ? `Bookmarked · Highlight Q.${q.qNo} in Answer Key`
+                          : `Highlight Q.${q.qNo} in Answer Key`
+                      }
+                      style={{ top: `${tagTopPx}px` }}
+                      className={`absolute left-0 z-20 min-w-[34px] min-h-[28px] px-1.5 py-0.5 text-[11px] font-mono-tabular font-semibold border transition-colors cursor-pointer inline-flex items-center justify-center gap-0.5 ${
                         isActive
                           ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                          : isBookmarked
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)]'
                           : 'bg-[var(--bg-canvas)] text-[var(--text-primary)] border-[var(--border-strong)]/75 hover:border-[var(--accent)] hover:text-[var(--accent)]'
                       }`}
                     >
-                      Q{q.qNo}
+                      {isBookmarked && (
+                        <Bookmark className="w-2.5 h-2.5 fill-current shrink-0" aria-hidden="true" />
+                      )}
+                      <span>Q{q.qNo}</span>
                     </button>
                   )}
                 </React.Fragment>
+              );
+            })}
+
+            {/* Explanation Highlight Flash (triggered from Answer Key Exp button or E shortcut) */}
+            {explanationsOnPage.map((exp) => {
+              const expKey = `${pageNumber}:${exp.qNo}`;
+              const isFlashing =
+                flashHighlight?.page === pageNumber &&
+                flashHighlight.qNo === exp.qNo &&
+                flashHighlight.kind === 'explanation';
+              if (!isFlashing) return null;
+
+              const topPx = Math.max(0, exp.yNorm * height);
+              const heightPx = Math.max(40, exp.heightNorm * height);
+
+              return (
+                <div
+                  key={`flash-e-${expKey}-${flashHighlight.nonce}`}
+                  className="absolute left-2 right-2 z-20 pointer-events-none border-2 border-[var(--highlight-border)] bg-[var(--highlight-flash)] animate-question-flash"
+                  style={{
+                    top: `${topPx}px`,
+                    height: `${Math.max(24, Math.min(height - topPx - 4, heightPx))}px`,
+                  }}
+                />
               );
             })}
 
@@ -505,7 +653,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(
                 )}
               </div>
             )}
-          </>
+          </div>
         ) : (
           /* Off-screen lightweight placeholder while canvas is destroyed to conserve iPadOS RAM */
           <div className="w-full h-full flex items-center justify-center bg-[var(--bg-surface)] text-xs font-mono-tabular text-[var(--text-muted)]">

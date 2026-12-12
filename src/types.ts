@@ -38,6 +38,34 @@ export interface QuestionAnchor {
   sectionId?: string;
   linkedAnswer?: string;
   linkedAnswerSectionId?: string;
+  linkedExplanationPage?: number;
+  linkedExplanationYNorm?: number;
+  linkedExplanationSectionId?: string;
+}
+
+export interface ExplanationAnchor {
+  qNo: string;
+  numericNo: number;
+  page: number; // 1-based page number
+  x: number; // PDF points from left
+  y: number; // PDF points from top of page
+  height: number; // Estimated explanation block height in PDF points
+  pageWidth: number;
+  pageHeight: number;
+  yNorm: number; // 0..1 from top of page
+  heightNorm: number; // 0..1 relative to page height
+  sectionId?: string;
+  linkedQuestionPage?: number;
+  linkedQuestionYNorm?: number;
+  linkedQuestionSectionId?: string;
+  preview?: string;
+  matchSource?:
+    | 'explicit-header'
+    | 'numbered-after-key'
+    | 'inline-after-question'
+    | 'stem-match'
+    | 'sequential-fallback'
+    | 'back-of-book';
 }
 
 export interface AnswerKeyEntry {
@@ -50,6 +78,9 @@ export interface AnswerKeyEntry {
   linkedPage?: number;
   linkedYNorm?: number;
   linkedSectionId?: string;
+  linkedExplanationPage?: number;
+  linkedExplanationYNorm?: number;
+  linkedExplanationSectionId?: string;
   sourceKind?: 'table' | 'column-table' | 'indicator' | 'pinned';
 }
 
@@ -62,8 +93,10 @@ export interface ParsedSection {
   startYNorm: number;
   endPage: number;
   answerKeyPage?: number;
+  explanationStartPage?: number;
   questions: QuestionAnchor[];
   answers: AnswerKeyEntry[];
+  explanations?: ExplanationAnchor[];
   isManualPin?: boolean;
 }
 
@@ -74,6 +107,7 @@ export interface ParsedDocumentMap {
   sections: ParsedSection[];
   totalQuestions: number;
   totalAnswers: number;
+  totalExplanations?: number;
 }
 
 export type SelectionRole = 'toc' | 'title' | 'answerKey' | 'correctAnswer' | 'explanation';
@@ -118,6 +152,7 @@ export interface DocumentRecord {
   zoom: number;
   parsedMap: ParsedDocumentMap | null;
   manualAnswerPages: Record<string, number[]>; // sectionId -> pinned PDF page numbers
+  bookmarkedQuestions?: string[]; // `${sectionId}:${numericNo}` keys
   calibration?: SectionCalibrationProfile;
   watermarksRemoved?: boolean;
 }
@@ -133,6 +168,9 @@ export interface FileBlobRecord {
 export interface AppSettings {
   theme: ThemeMode;
   applyThemeToDocument: boolean;
+  cropHeaderFooter: boolean;
+  cropTopPct: number; // 0..20 (% of page height cropped from top)
+  cropBottomPct: number; // 0..20 (% of page height cropped from bottom)
   spoilerMask: boolean;
   autoFollowSection: boolean;
   pencilInstantInk: boolean;
@@ -153,6 +191,7 @@ export interface BackupPayload {
     zoom: number;
     parsedMap: ParsedDocumentMap | null;
     manualAnswerPages: Record<string, number[]>;
+    bookmarkedQuestions?: string[];
     calibration?: SectionCalibrationProfile;
   }>;
   annotations: Array<{

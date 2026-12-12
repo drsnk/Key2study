@@ -6,6 +6,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Key to Study" />
+    <meta name="theme-color" content="#e5e0d4" />
     <title>Key to Study — Question Bank PDF &amp; Synchronized Answer Key Reader</title>
     <meta
       name="description"
@@ -27,10 +28,24 @@
     <script>
       (function () {
         try {
+          var isStandalone =
+            window.navigator.standalone === true ||
+            (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+          if (isStandalone) {
+            document.documentElement.setAttribute('data-standalone', 'true');
+          }
+          var themeColors = {
+            light: '#e5e0d4',
+            dark: '#21242b',
+            amoled: '#0d0f12',
+            warm: '#251e18',
+          };
           var saved = localStorage.getItem('keysplit_theme');
           if (saved === 'light' || saved === 'dark' || saved === 'amoled' || saved === 'warm') {
             document.documentElement.setAttribute('data-theme', saved);
             if (saved !== 'light') document.documentElement.classList.add('dark');
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta && themeColors[saved]) meta.setAttribute('content', themeColors[saved]);
           }
           var rawSettings = localStorage.getItem('keysplit_settings');
           if (rawSettings) {
