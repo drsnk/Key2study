@@ -38,7 +38,14 @@ jobs:
 
       - name: Build production release
         run: |
+          REPO_NAME="${{ github.event.repository.name }}"
+          if [[ "$REPO_NAME" == *.github.io ]]; then
+            export APP_BASE_PATH="/"
+          else
+            export APP_BASE_PATH="/${REPO_NAME}/"
+          fi
           npm run build
+          cp dist/index.html dist/404.html
           touch dist/.nojekyll
 
       - name: Upload release artifact
